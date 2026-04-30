@@ -1,0 +1,259 @@
+================================================================================
+POC PLAN & ARCHITECTURE: DUAL RTSP STREAM → NX META (Ubuntu, CPU Encoding)
+================================================================================
+Date: 2026-04-28
+
+--------------------------------------------------------------------------------
+OVERVIEW
+--------------------------------------------------------------------------------
+2 RTSP streams, each sourced from a video file (1.mp4, 4.mp4) with an animated
+bouncing bounding box overlaid on the video frames (ping pong style). Streams
+are served directly via GstRtspServer (GStreamer, CPU x264 encoding) and
+ingested by NX Meta VMS. Sender UTC and receiver UTC are mapped for timeline
+alignment.
+
+--------------------------------------------------------------------------------
+ARCHITECTURE DIAGRAM
+--------------------------------------------------------------------------------
+
+ ┌─────────────────────────────────────────────────────────────────┐
+ │                        Ubuntu Host                               │
+ │                                                                  │
+ │  ┌──────────────────────────────────────────────────────────┐  │
+ │  │  enc_cpu.py  (single process, GstRtspServer on :8555)    │  │
+ │  │                                                           │  │
+ │  │  ┌──────────────────────┐  ┌──────────────────────────┐  │  │
+ │  │  │  BBoxAnimator        │  │  BBoxAnimator             │  │  │
+ │  │  │  source: 1.mp4       │  │  source: 4.mp4            │  │  │
+ │  │  │  vx=+2.0, vy=+1.5   │  │  vx=-1.8, vy=+2.2        │  │  │
+ │  │  │  start: (50, 50)     │  │  start: (1180, 360)       │  │  │
+ │  │  │  bbox overlay + UTC  │  │  bbox overlay + UTC       │  │  │
+ │  │  └──────────┬───────────┘  └──────────┬────────────────┘  │  │
+ │  │             │                          │                    │  │
+ │  │       get_canvas()              get_canvas()               │  │
+ │  │             │                          │                    │  │
+ │  │  ┌──────────▼──────────────────────────▼────────────────┐  │  │
+ │  │  │         GstRtspServer (GStreamer appsrc → x264enc)    │  │  │
+ │  │  │   rtsp://<host>:8555/stream1  ← 1.mp4 + bbox         │  │  │
+ │  │  │   rtsp://<host>:8555/stream2  ← 4.mp4 + bbox         │  │  │
+ │  │  └───────────────────────────────────────────────────────┘  │  │
+ │  └──────────────────────────────────────────────────────────────┘  │
+ │                           │                                      │
+ │                           ▼                                      │
+ │  ┌──────────────────────────────────────────────────┐          │
+ │  │              NX Meta VMS                          │          │
+ │  │  Camera 1 ← rtsp://<host>:8555/stream1           │          │
+ │  │  Camera 2 ← rtsp://<host>:8555/stream2           │          │
+ │  │  UTC: sender OSD vs NX Meta timeline aligned     │          │
+ │  └──────────────────────────────────────────────────┘          │
+ └─────────────────────────────────────────────────────────────────┘
+
+--------------------------------------------------------------------------------
+FILE STRUCTURE
+--------------------------------------------------------------------------------
+
+POC_nxmeta/
+├── enc_cpu.py          # GstRtspServer — serves both RTSP streams
+├── bbox_gen.py         # BBoxAnimator — video file reader + bbox overlay engine
+├── utc_mapper.py       # Sender/receiver UTC sync utility  [TODO]
+├── 1.mp4               # Source video for stream1
+├── 4.mp4               # Source video for stream2
+└── requirements.txt    [TODO]
+
+--------------------------------------------------------------------------------
+COMPONENT DESIGN
+--------------------------------------------------------------------------------
+
+[ enc_cpu.py — RTSP Server ]
+
+  Responsibilities:
+  - Instantiate two BBoxAnimator objects (one per video file)
+  - Serve both as RTSP streams via GstRtspServer on port 8555
+  - GStreamer pipeline per stream:
+      appsrc → videoconvert → x264enc → rtph264pay
+
+  GStreamer pipeline (CPU):
+    appsrc (BGR frames via get_canvas())
+      ! videoconvert
+      ! video/x-raw,format=I420
+      ! x264enc bitrate=5000
+      ! rtph264pay config-interval=1 pt=96
+
+  Launch (single process, both streams):
+    python enc_cpu.py
+
+  RTSP endpoints:
+    rtsp://<host>:8555/stream1   ← 1.mp4 + bbox overlay
+    rtsp://<host>:8555/stream2   ← 4.mp4 + bbox overlay
+
+  View with GStreamer:
+    gst-launch-1.0 rtspsrc location=rtsp://<host>:8555/stream1 \
+      ! decodebin ! autovideosink
+
+
+[ bbox_gen.py — Video + Ping Pong Overlay Engine ]
+
+  Responsibilities:
+  - Read frames from a video file (loops when EOF reached)
+  - Resize frames to 1280x720 output resolution
+  - Draw animated bounding box on top of each video frame
+  - Overlay UTC timestamp and frame/PTS info as OSD
+  - Expose get_canvas() for GstRtspServer appsrc consumption
+  - Run frame read + animation in a background daemon thread
+
+  Motion model (per frame):
+    x += vx
+    y += vy
+
+  Wall bounce logic:
+    if x <= 0  or  x + bbox_w >= W  →  vx = -vx
+    if y <= 0  or  y + bbox_h >= H  →  vy = -vy
+
+  Visual example (top-down view):
+    ┌─────────────────────────────┐
+    │  ┌──┐                       │  ← start top-left
+    │  └──┘                       │
+    │        ↘                    │
+    │           ┌──┐              │
+    │           └──┘              │
+    │                  ↘          │
+    │                       ┌──┐  │  ← hits right wall, vx flips
+    │                       └──┘  │
+    │                   ↙         │
+    │           ┌──┐              │
+    │           └──┘              │
+    └─────────────────────────────┘
+
+  BBox visual style:
+    - Solid green border (2px)
+    - Semi-transparent green fill (15% alpha)
+    - Corner tick marks
+    - Label ("stream1" / "stream2") with black background above box
+
+  OSD overlays:
+    - Top-left:    UTC timestamp  "UTC 2026-04-28T12:00:00.000"
+                   (white text, dark outline — readable on any video)
+    - Bottom-left: "frame=N  pts=Xms"
+
+  Stream parameters:
+    ┌─────────┬───────┬──────┬──────────────┬───────────┐
+    │ Stream  │  vx   │  vy  │  Start pos   │  Source   │
+    ├─────────┼───────┼──────┼──────────────┼───────────┤
+    │ stream1 │ +2.0  │ +1.5 │ (50, 50)     │  1.mp4    │
+    │ stream2 │ -1.8  │ +2.2 │ (1180, 360)  │  4.mp4    │
+    └─────────┴───────┴──────┴──────────────┴───────────┘
+
+  BBox size:  120 × 80 px
+  Output res: 1280 × 720 (video resized if needed)
+
+  Speed note:
+    At 25 fps with vx=2 → crosses 1280px frame in ~640 frames (~25 seconds).
+    Visually slow and smooth.
+
+  Standalone test modes:
+    python bbox_gen.py --show              # live preview window (press q)
+    python bbox_gen.py --output /tmp/t.mp4 # write test clip headlessly
+
+
+[ UTC Timestamp Embedding — RTCP Sender Reports (NTP) ]
+
+  Method: RTCP Sender Reports with ntp-time-source = unix (UTC wall clock)
+  Set on rtpbin ('manager') inside do_configure() in enc_cpu.py.
+
+  How it works:
+    - rtpbin emits RTCP SR packets every ~5 seconds (standard RTP interval)
+    - Each SR contains:
+        NTP timestamp  ← absolute UTC (Unix epoch, system clock)
+        RTP timestamp  ← matching relative RTP clock value at that moment
+    - NX Meta reads this pair and interpolates UTC for every frame in between
+
+  Two-layer UTC alignment:
+    1. Machine: RTCP SR NTP/RTP pair → NX Meta maps all RTP timestamps → UTC
+    2. Human:   OSD UTC text visible in playback for manual/visual verification
+
+  UTC Mapping Sequence:
+    enc_cpu.py (rtpbin)      GstRtspServer         NX Meta
+          │                        │                   │
+          │── RTP frame[N] ──────>│                   │
+          │   rtp_ts = N*3600      │                   │
+          │                        │──── RTSP/RTP ───>│
+          │── RTCP SR (every ~5s)->│                   │
+          │   ntp_ts = UTC now     │──── RTCP ───────>│
+          │   rtp_ts = current     │                   │ frame UTC = interpolated
+          │                        │                   │   from SR ntp/rtp pair
+
+  OSD overlay (visual layer, bbox_gen.py):
+    - Top-left:    "UTC 2026-04-28T12:00:00.000"  (white + dark outline)
+    - Bottom-left: "frame=N  pts=Xms"
+
+
+[ NX Meta Integration ]
+
+  Steps:
+  1. Start enc_cpu.py on the Ubuntu host
+  2. Open NX Meta Desktop → Add Camera → Generic RTSP
+  3. URL: rtsp://<host>:8555/stream1
+  4. Repeat for stream2 → rtsp://<host>:8555/stream2
+  5. NX Meta stores ingest timestamp per frame via PTS → maps to wall clock
+  6. UTC alignment check: compare OSD timestamp in playback vs NX Meta timeline
+     Acceptable drift: < 1 frame = 40ms at 25 fps
+
+--------------------------------------------------------------------------------
+SETUP STEPS
+--------------------------------------------------------------------------------
+
+  # 1. Install system dependencies
+  sudo apt install python3-opencv python3-pip \
+       gstreamer1.0-tools gstreamer1.0-plugins-base \
+       gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly \
+       gstreamer1.0-rtsp python3-gi gir1.2-gstreamer-1.0 \
+       gir1.2-gst-rtsp-server-1.0
+
+  # 2. Install Python packages
+  pip install numpy opencv-python PyGObject
+
+  # 3. Place video files alongside the scripts
+  #    1.mp4  →  POC_nxmeta/1.mp4
+  #    4.mp4  →  POC_nxmeta/4.mp4
+
+  # 4. Start both RTSP streams (single process)
+  python enc_cpu.py
+
+  # 5. Verify streams with GStreamer
+  gst-launch-1.0 rtspsrc location=rtsp://192.168.10.80:8555/stream1 \
+    ! decodebin ! autovideosink
+
+  # 6. Add to NX Meta as Generic RTSP cameras
+
+--------------------------------------------------------------------------------
+KEY DESIGN DECISIONS
+--------------------------------------------------------------------------------
+
+  ┌──────────────────┬──────────────────────┬──────────────────────────────────┐
+  │ Decision         │ Choice               │ Reason                           │
+  ├──────────────────┼──────────────────────┼──────────────────────────────────┤
+  │ Encoder          │ x264enc (GStreamer)   │ No GPU dependency, portable      │
+  │ RTSP server      │ GstRtspServer        │ Built-in, no extra process/config│
+  │ Frame source     │ Video files (looped) │ Realistic content under the bbox │
+  │ BBox rendering   │ OpenCV overlay       │ Semi-transparent fill + border   │
+  │ UTC embed        │ RTCP NTP + OSD       │ Machine (RTCP SR) + human (OSD)  │
+  │ BBox motion      │ Ping pong bounce     │ All 4 sides, slow, deterministic │
+  │ Stream count     │ 2 (single process)   │ Different video + velocity/start │
+  └──────────────────┴──────────────────────┴──────────────────────────────────┘
+
+--------------------------------------------------------------------------------
+NEXT STEPS
+--------------------------------------------------------------------------------
+
+  1. [DONE] Implement bbox_gen.py  ← video reader + ping pong overlay
+  2. [DONE] Wire BBoxAnimator into enc_cpu.py (replaced Cap_Gstremer)
+  3. [DONE] Remove MediaMTX dependency — GstRtspServer used directly
+  4. [DONE] Embed UTC via RTCP NTP (ntp-time-source=unix on rtpbin)
+  5. [ ]    Test RTSP stream via GStreamer viewer
+  6. [ ]    Integrate with NX Meta and verify UTC alignment
+             - Compare OSD timestamp vs NX Meta timeline
+             - Acceptable drift: < 1 frame = 40ms at 25 fps
+
+================================================================================
+END OF PLAN
+================================================================================

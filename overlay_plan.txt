@@ -1,0 +1,286 @@
+================================================================================
+OVERLAY INTEGRATION PLAN & ARCHITECTURE: NX META HTTP API ANALYTICS OBJECTS
+================================================================================
+Date: 2026-04-29
+
+--------------------------------------------------------------------------------
+OVERVIEW
+--------------------------------------------------------------------------------
+The existing POC burns bounding box overlays into the RTSP video pixels using
+OpenCV (bbox_gen.py). NX Meta receives plain H.264 video and has no awareness
+of the boxes as detection objects.
+
+This integration adds a second, parallel channel: bounding box coordinates are
+POST-ed as analytics metadata to the NX Meta HTTP REST API at 25 fps. NX Meta
+stores this metadata and the desktop client renders the boxes as native overlay
+objects on the camera feed — enabling:
+
+  - Bounding boxes searchable/queryable in the NX Meta OBJECTS tab
+  - Object timeline indexed by type, label, confidence
+  - Overlay visible in both live view and recorded playback
+  - Two-layer verification: OpenCV box (video pixels) + NX Meta box (metadata)
+
+--------------------------------------------------------------------------------
+ARCHITECTURE DIAGRAM
+--------------------------------------------------------------------------------
+
+ ┌────────────────────────────────────────────────────────────────────────────┐
+ │                              Ubuntu Host                                   │
+ │                                                                            │
+ │  ┌──────────────────────────────────────────────────────────────────────┐ │
+ │  │  enc_cpu.py  (single process)                                        │ │
+ │  │                                                                       │ │
+ │  │  ┌──────────────────────┐    ┌──────────────────────────┐           │ │
+ │  │  │  BBoxAnimator        │    │  BBoxAnimator             │           │ │
+ │  │  │  source: 1.mp4       │    │  source: 4.mp4            │           │ │
+ │  │  │  stream_id=1         │    │  stream_id=2              │           │ │
+ │  │  └────┬─────────────────┘    └────┬──────────────────────┘           │ │
+ │  │       │ get_canvas()              │ get_canvas()                      │ │
+ │  │       │ get_bbox_state()          │ get_bbox_state()                  │ │
+ │  │       │                           │                                   │ │
+ │  │  ┌────▼───────────────────────────▼────────────────────────────────┐ │ │
+ │  │  │         GstRtspServer (appsrc → x264enc → rtph264pay)           │ │ │
+ │  │  │   rtsp://<host>:8555/stream1  ← 1.mp4 + bbox burned in pixels  │ │ │
+ │  │  │   rtsp://<host>:8555/stream2  ← 4.mp4 + bbox burned in pixels  │ │ │
+ │  │  └────────────────────────────────────────────────────────────────┘ │ │
+ │  │                                                                       │ │
+ │  │  ┌─────────────────────────────────────────────────────────────────┐ │ │
+ │  │  │  OverlayPusher (stream1)    OverlayPusher (stream2)             │ │ │
+ │  │  │  daemon thread @ 25fps      daemon thread @ 25fps               │ │ │
+ │  │  │  get_bbox_state() → norm.   get_bbox_state() → norm.            │ │ │
+ │  │  │  coords → POST metadata     coords → POST metadata              │ │ │
+ │  │  └────────────────────────┬───────────────────────────────────────┘ │ │
+ │  │                           │ NXMetaClient (shared, keep-alive session)│ │
+ │  └───────────────────────────┼──────────────────────────────────────────┘ │
+ │                              │ HTTPS REST API :7001                        │
+ │  ┌───────────────────────────▼──────────────────────────────────────────┐ │
+ │  │              NX Meta VMS                                             │ │
+ │  │  Camera 1 ← rtsp://<host>:8555/stream1  (RTSP video)               │ │
+ │  │  Camera 2 ← rtsp://<host>:8555/stream2  (RTSP video)               │ │
+ │  │                                                                       │ │
+ │  │  Analytics Engine: com.poc.bbox.overlay  (REST-only)                │ │
+ │  │    DeviceAgent stream1 ← POST .../metadata/object  (25fps)          │ │
+ │  │    DeviceAgent stream2 ← POST .../metadata/object  (25fps)          │ │
+ │  │                                                                       │ │
+ │  │  NX Client renders:                                                  │ │
+ │  │    • Video pixels: burned-in OpenCV green box                       │ │
+ │  │    • Native overlay: NX Meta bounding box from metadata              │ │
+ │  │    • OBJECTS tab: trackId, typeId, confidence, label, timestamp     │ │
+ │  └──────────────────────────────────────────────────────────────────────┘ │
+ └────────────────────────────────────────────────────────────────────────────┘
+
+--------------------------------------------------------------------------------
+FILE STRUCTURE
+--------------------------------------------------------------------------------
+
+POC_nxmeta/
+├── enc_cpu.py          # GstRtspServer + wires OverlayPusher in __main__
+├── bbox_gen.py         # BBoxAnimator — added get_bbox_state(), extended lock
+├── nx_overlay.py       # NXMetaClient + OverlayPusher (NEW)
+├── nx_setup.py         # One-time registration helper (NEW)
+├── config.json         # Server config + IDs template (NEW)
+├── overlay_plan.txt    # This file
+├── 1.mp4               # Source video for stream1
+└── 4.mp4               # Source video for stream2
+
+--------------------------------------------------------------------------------
+COMPONENT DESIGN
+--------------------------------------------------------------------------------
+
+[ bbox_gen.py — Changes ]
+
+  get_bbox_state() — new public method:
+    Acquires self._lock and returns (x, y, frame_index) as an atomic snapshot.
+    OverlayPusher calls this instead of reading fields directly.
+
+  _run() — lock scope extended:
+    self._step(), self._draw(), and self._frame assignment now all happen under
+    a single self._lock acquire.  This ensures the pusher never reads a
+    partially-updated (x, y, frame_index) triple.
+
+[ nx_overlay.py — NXMetaClient ]
+
+  Owns a requests.Session (keep-alive) and the Bearer token.
+  Thread-safe via internal threading.Lock().
+
+  Auth:
+    login()       POST /rest/v1/login/sessions → Bearer token
+    logout()      DELETE /rest/v1/login/sessions/{token}
+    ensure_auth() Proactive re-login if token age > (TTL - margin)
+                  Reactive re-login on 401 (retry once)
+
+  Discovery:
+    get_devices() GET /rest/v2/devices
+
+  Engine:
+    get_or_create_engine(manifest)   Idempotent — finds by manifest id or creates
+
+  Device agents:
+    get_or_create_device_agent(engine_id, device_id)  Idempotent
+
+  Hot path (called at 25 fps per stream):
+    post_metadata(engine_id, agent_id, ts_us, dur_us, objects)
+      POST /rest/v4/analytics/engines/{engineId}/deviceAgents/{agentId}/metadata/object
+      Timeout: 0.5s (configurable)
+
+[ nx_overlay.py — OverlayPusher ]
+
+  One instance per stream, daemon thread at fps (25).
+
+  _push_loop():
+    interval = 1/25 = 40ms
+    each iteration:
+      x, y, fidx = animator.get_bbox_state()
+      objects    = _build_objects(x, y)       ← normalize pixels to 0.0-1.0
+      ts_us, dur_us = _calc_timestamp(fidx)   ← microseconds aligned to PTS
+      client.post_metadata(...)
+      any exception → log warning, skip frame (never crash RTSP server)
+
+  Coordinate conversion (fixed for 1280×720):
+    bx = x / 1280
+    by = y / 720
+    bw = 120 / 1280 = 0.09375
+    bh =  80 / 720  = 0.11111
+
+  Timestamp:
+    ts_us  = frame_index × 40000
+    dur_us = 40000
+
+[ nx_setup.py — One-time Registration ]
+
+  Run once before enc_cpu.py.  Steps:
+    1. Login
+    2. GET /rest/v2/devices — auto-match by sourceUrl or prompt
+    3. get_or_create_engine(manifest)
+    4. get_or_create_device_agent(engine_id, device_id) for each stream
+    5. Write engine_id, device_id, device_agent_id back into config.json
+    6. Logout
+
+  Options:
+    --config <path>   default: ./config.json
+    --list-devices    print device table and exit
+    --dry-run         skip all writes, show what would happen
+
+[ config.json ]
+
+  nx_meta:   host, port, username, password, verify_ssl
+  analytics: engine_id (filled by nx_setup.py), manifest (isRestOnly: true)
+  streams:   stream1 and stream2 each have device_id, device_agent_id,
+             track_id, type_id (all filled by nx_setup.py)
+  overlay:   fps, confidence, token_refresh_margin_seconds,
+             api_timeout_seconds, max_lag_frames
+
+--------------------------------------------------------------------------------
+API CALL SEQUENCE
+--------------------------------------------------------------------------------
+
+[ A: Startup — nx_setup.py (run once) ]
+
+  POST /rest/v1/login/sessions                         → Bearer token
+  GET  /rest/v2/devices                                → find device IDs
+  GET  /rest/v4/analytics/engines                      → check engine exists
+  POST /rest/v4/analytics/engines                      → register if absent
+  POST /rest/v4/analytics/engines/{id}/deviceAgents   → stream1
+  POST /rest/v4/analytics/engines/{id}/deviceAgents   → stream2
+  DELETE /rest/v1/login/sessions/{token}               → logout
+
+[ B: Runtime — enc_cpu.py (every 40ms per stream) ]
+
+  ensure_auth()   [no-op if token fresh; re-login if near expiry]
+  POST /rest/v4/analytics/engines/{engineId}
+         /deviceAgents/{agentId}/metadata/object
+  Body:
+  {
+    "timestampUs": <frame_index × 40000>,
+    "durationUs":  40000,
+    "objects": [{
+      "trackId":     "track_stream1",
+      "typeId":      "nx.base.vehicle",
+      "boundingBox": { "x": <bx>, "y": <by>, "width": 0.09375, "height": 0.11111 },
+      "confidence":  0.95,
+      "attributes":  { "label": "stream1" }
+    }]
+  }
+
+[ C: Token refresh (transparent to OverlayPusher) ]
+
+  NXMetaClient._request():
+    ensure_auth() → if (now - acquired) > (TTL - 300s): login()
+    if 401 response: login(), retry once
+
+--------------------------------------------------------------------------------
+SETUP & RUN STEPS
+--------------------------------------------------------------------------------
+
+  # 1. Fill in NX Meta credentials
+  edit config.json → set nx_meta.host, nx_meta.password
+
+  # 2. Register analytics engine + device agents (once)
+  python nx_setup.py
+
+  # 3. Verify config.json has no empty IDs
+  cat config.json   # engine_id, device_id, device_agent_id should all be filled
+
+  # 4. Start streams + overlay pushers
+  python enc_cpu.py
+
+  # 5. Verify RTSP streams still work
+  gst-launch-1.0 rtspsrc location=rtsp://192.168.10.80:8555/stream1 \
+    ! decodebin ! autovideosink
+
+  # 6. Open NX Meta Desktop
+  #    Camera view → OBJECTS tab → bounding boxes should appear
+  #    Box should move in sync with the OpenCV green box in the video
+
+--------------------------------------------------------------------------------
+KEY DESIGN DECISIONS
+--------------------------------------------------------------------------------
+
+  ┌──────────────────────────┬────────────────────────┬────────────────────────┐
+  │ Decision                 │ Choice                 │ Reason                 │
+  ├──────────────────────────┼────────────────────────┼────────────────────────┤
+  │ Overlay channel          │ NX Meta HTTP REST API  │ No SDK/plugin install  │
+  │ Engine type              │ isRestOnly: true       │ Python-only, no C++    │
+  │ Coord system             │ Normalized 0.0-1.0     │ NX Meta API requirement│
+  │ Timestamp                │ frame_index × 40000μs  │ Aligned to RTP PTS     │
+  │ Auth                     │ Bearer token + refresh │ NX Meta standard auth  │
+  │ Thread model             │ 2 daemon threads       │ Non-blocking to RTSP   │
+  │ Error handling           │ Log + skip frame       │ RTSP server unaffected │
+  │ HTTP transport           │ requests.Session       │ Keep-alive, low latency│
+  │ Setup                    │ nx_setup.py (once)     │ Idempotent, re-runnable│
+  └──────────────────────────┴────────────────────────┴────────────────────────┘
+
+--------------------------------------------------------------------------------
+VERIFICATION
+--------------------------------------------------------------------------------
+
+  1. RTSP streams unaffected:
+     gst-launch-1.0 rtspsrc location=rtsp://<host>:8555/stream1 \
+       ! decodebin ! autovideosink
+     Expected: video with bouncing green box, no interruption
+
+  2. nx_setup.py completes:
+     python nx_setup.py
+     Expected: all IDs filled in config.json, "Setup complete" printed
+
+  3. enc_cpu.py starts with overlay:
+     python enc_cpu.py
+     Expected log: "NX Meta overlay pushers started for stream1 and stream2"
+
+  4. NX Meta UI — live view:
+     Open camera view → OBJECTS tab
+     Expected: bounding box overlay moving in sync with video box
+
+  5. NX Meta UI — recorded playback:
+     Scrub 10s back on timeline
+     Expected: boxes visible on recorded frames
+
+  6. Graceful degradation:
+     Stop NX Meta server mid-run
+     Expected: RTSP streams keep playing; pusher logs "frame push skipped" per frame
+
+  Acceptable visual drift between OpenCV box and NX Meta overlay: < 3 frames (120ms)
+
+================================================================================
+END OF OVERLAY PLAN
+================================================================================

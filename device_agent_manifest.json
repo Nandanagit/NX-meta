@@ -1,0 +1,14 @@
+{
+  "typeLibrary": {
+    "objectTypes": []
+  },
+  "supportedTypes": [
+    {
+      "objectTypeId": "nx.base.Vehicle",
+      "attributes": [
+        "Color",
+        "Brand"
+      ]
+    }
+  ]
+}

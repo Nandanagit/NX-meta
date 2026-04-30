@@ -1,0 +1,42 @@
+{
+  "nx_meta": {
+    "host": "192.168.10.80",
+    "port": 7001,
+    "username": "admin",
+    "password": "Qwert@123",
+    "verify_ssl": false
+  },
+  "analytics": {
+    "engine_id": "570687b4-4876-5841-bfbe-1d24a9914ffa",
+    "manifest": {
+      "id": "com.poc.bbox.overlay",
+      "name": "POC BBox Overlay",
+      "version": "1.0.0",
+      "vendor": "POC",
+      "description": "Bouncing bounding box overlay from RTSP POC",
+      "engineType": "analytics",
+      "isRestOnly": true
+    }
+  },
+  "streams": {
+    "stream1": {
+      "device_id": "{92f5653a-5c4b-bb61-3258-4b85acef0f33}",
+      "device_agent_id": "{92f5653a-5c4b-bb61-3258-4b85acef0f33}",
+      "track_id": "track_stream1",
+      "type_id": "nx.base.vehicle"
+    },
+    "stream2": {
+      "device_id": "{e76a06e6-302a-9dc5-1de7-c99da9ab469b}",
+      "device_agent_id": "{e76a06e6-302a-9dc5-1de7-c99da9ab469b}",
+      "track_id": "track_stream2",
+      "type_id": "nx.base.vehicle"
+    }
+  },
+  "overlay": {
+    "fps": 25,
+    "confidence": 0.95,
+    "token_refresh_margin_seconds": 300,
+    "api_timeout_seconds": 0.5,
+    "max_lag_frames": 3
+  }
+}

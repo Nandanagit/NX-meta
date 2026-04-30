@@ -1,0 +1,313 @@
+================================================================================
+POC_nxmeta — System Overview
+Date: 2026-04-29
+================================================================================
+
+--------------------------------------------------------------------------------
+HOW IT WORKS — BIG PICTURE
+--------------------------------------------------------------------------------
+
+Two RTSP video streams are served from this machine. Each stream shows a video
+file with a green bounding box that bounces around the frame (ping-pong). The
+same bounding box positions are also sent to NX Meta as analytics metadata via
+the Stub Analytics Plugin, so NX Meta renders a native overlay box on top of
+the camera feed — separate from the burned-in pixels.
+
+  Video file (1.mp4 / 4.mp4)
+       │
+       ▼
+  BBoxAnimator  ──► get_canvas()  ──► GstRtspServer  ──► RTSP stream  ──► NX Meta camera
+       │                                                                    (video pixels
+       │                                                                     with green box)
+       │
+       ▼
+  gen_streams.py (run once)
+       │
+       ▼
+  stream1_stream.json / stream2_stream.json
+       │
+       ▼
+  Stub Analytics Plugin (NX Meta)  ──► native overlay box on camera feed
+                                        (searchable in OBJECTS tab)
+
+--------------------------------------------------------------------------------
+FILE-BY-FILE DESCRIPTION
+--------------------------------------------------------------------------------
+
+[ enc_cpu.py ]
+
+  Entry point. Run with: python3 enc_cpu.py
+
+  Contains two classes and a __main__ block.
+
+  SensorFactory (GstRtspServer.RTSPMediaFactory):
+    - Builds one GStreamer pipeline per stream:
+        appsrc → queue → videoconvert → x264enc → rtph264pay
+    - on_need_data() is called by GStreamer when it needs a frame.
+      It calls cap.get_canvas() to get the current BGR frame from
+      BBoxAnimator, packs it into a Gst.Buffer with correct PTS, and
+      pushes it into the appsrc.
+    - Paces frame delivery using wall clock vs sent-frame count to
+      maintain the target fps.
+
+  RTSP_utility_server (GstRtspServer.RTSPServer):
+    - Manages the GStreamer RTSP server on port 8555.
+    - Mounts one SensorFactory per stream at /stream1, /stream2.
+    - Runs the GLib main loop in a daemon thread.
+    - Exposes start/stop/status helpers.
+
+  encoders:
+    - Thin container class that wraps RTSP_utility_server for
+      multi-stream management.
+
+  Cap_Gstremer:
+    - Legacy class (not used in current __main__). Reads a video file
+      and exposes get_canvas(). Kept for reference.
+
+  __main__:
+    - Creates two BBoxAnimator instances:
+        stream1: 1.mp4, vx=+2.0, vy=+1.5, start=(50,50),   1280x720 @25fps
+        stream2: 4.mp4, vx=-1.8, vy=+2.2, start=(1180,360), 1280x720 @25fps
+    - Starts RTSP_utility_server on port 8555 with both animators.
+    - Loops until KeyboardInterrupt, then shuts down cleanly.
+
+  RTSP endpoints served:
+    rtsp://<host>:8555/stream1
+    rtsp://<host>:8555/stream2
+
+
+[ bbox_gen.py ]
+
+  Defines BBoxAnimator. Used by enc_cpu.py as the frame source.
+
+  BBoxAnimator:
+    - Reads frames from a video file using OpenCV VideoCapture.
+    - Loops the video when EOF is reached.
+    - Resizes each frame to out_width x out_height (default 1280x720).
+    - Runs the animation loop in a background daemon thread at the
+      configured fps (default 25).
+    - Maintains (x, y) position of the bounding box and (vx, vy)
+      velocity. Each frame, x += vx and y += vy. Velocity component
+      flips sign when the box hits a wall.
+    - Draws the bounding box on every frame:
+        * 15% alpha green fill
+        * 2px solid green border
+        * Black-background label ("stream1" or "stream2") above the box
+    - Thread-safe: _lock protects _frame, x, y, frame_index.
+      _step(), _draw(), and _frame assignment all happen inside one
+      lock acquire so callers always see a consistent state.
+
+  Public methods:
+    get_canvas()     → returns current frame (copy) for RTSP appsrc
+    get_bbox_state() → returns (x, y, frame_index) as atomic snapshot
+    isOpened()       → always True (compatibility shim)
+
+  Standalone test:
+    python3 bbox_gen.py --show          # live preview window
+    python3 bbox_gen.py --output t.mp4  # write test clip
+
+
+[ gen_streams.py ]
+
+  Run once to pre-generate the JSON files consumed by the NX Meta
+  Stub Analytics Plugin.
+
+  PingPong:
+    - Mirrors BBoxAnimator's physics exactly (same wall-bounce logic).
+    - Used to compute bounding box positions for every frame without
+      needing a video file or OpenCV.
+
+  STREAMS list:
+    - Two entries, one per stream, each with key, track_id, start
+      position, velocity, and label. Must match BBoxAnimator params
+      in enc_cpu.py __main__ to keep video pixel box and NX Meta
+      overlay box in sync.
+
+  generate_stream(cfg, n_frames):
+    - Runs PingPong for n_frames steps.
+    - Returns a list of dicts, one per frame:
+        trackId     : "track_s1" or "track_s2"
+        frameNumber : 0, 1, 2, ...
+        typeId      : "nx.base.Vehicle"  (built-in NX Meta type)
+        boundingBox : {x, y, width, height} all normalized 0.0–1.0
+        attributes  : {Color: "Green", Brand: "stream1"/"stream2"}
+
+  main():
+    - Writes device_agent_manifest.json (shared by both streams).
+    - Writes stream1_stream.json and stream2_stream.json.
+    - Default: 100,000 frames = 4000s = ~66 min per stream.
+    - Files are compact JSON (no whitespace), ~19 MB each.
+
+  Usage:
+    python3 gen_streams.py                    # 100,000 frames
+    python3 gen_streams.py --frames 5000      # shorter
+    python3 gen_streams.py --out-dir /tmp     # different output dir
+
+
+[ nx_overlay.py ]
+
+  Contains NXMetaClient and OverlayPusher. These implement the
+  alternative live REST push approach (not used in the current
+  stub-plugin-based setup, but fully coded for future use).
+
+  NXMetaClient:
+    - Wraps a requests.Session for the NX Meta REST API.
+    - Handles Bearer token auth: login(), logout(), ensure_auth().
+    - Proactively refreshes the token before it expires.
+    - Retries once on 401 responses.
+    - Key methods:
+        get_devices()                        → list cameras
+        get_engines() / create_engine()      → analytics engine management
+        get_or_create_engine(manifest)       → idempotent engine registration
+        get_or_create_device_agent(eid, did) → idempotent agent setup
+        post_metadata(engine_id, agent_id, ts_us, dur_us, objects)
+          → POST bounding box as metadata at 25fps
+
+  OverlayPusher:
+    - One instance per stream, runs as a daemon thread.
+    - Each tick (40ms at 25fps):
+        1. Reads (x, y, frame_index) from BBoxAnimator.get_bbox_state()
+        2. Normalizes: bx = x/1280, by = y/720, bw=0.09375, bh=0.11111
+        3. Calculates timestamp: ts_us = frame_index * 40000
+        4. POSTs the object to NX Meta via NXMetaClient.post_metadata()
+    - Any exception is caught and logged; the RTSP server is never
+      affected.
+    - start() / stop() to control the thread.
+
+  NOTE: This NX Meta version (6.1.x) returns 501 for analytics engine
+  creation via REST, so OverlayPusher is not wired into enc_cpu.py
+  currently. The stub plugin approach is used instead.
+
+
+[ nx_setup.py ]
+
+  One-time setup script. Run before enc_cpu.py whenever the NX Meta
+  cameras change or the stub plugin needs to be re-enabled.
+
+  What it does:
+    1. Logs in to NX Meta REST API.
+    2. Fetches the device list and matches devices to stream1/stream2
+       by name or URL. Falls back to interactive prompt if auto-match
+       fails.
+    3. Finds the "Stub, Object Streamer" engine in the engines list.
+    4. Enables the stub plugin device agent for each camera
+       via PATCH deviceAgents/{deviceId} with isEnabled=true.
+    5. Attempts to set stream file and manifest file paths via REST
+       (returns 501 on this NX Meta version — manual step needed).
+    6. Writes engine_id and device_agent_id back into config.json.
+
+  Options:
+    --list-devices   print camera table and exit
+    --list-engines   print analytics engine table and exit
+    --dry-run        show what would happen, make no changes
+    --config <path>  use a different config file (default: config.json)
+
+  Manual step (because /settings REST returns 501):
+    In NX Meta Desktop → each camera → Plugins → Stub Analytics Plugin:
+      Stream File:   /home/avcom/Documents/POC_nxmeta/stream1_stream.json
+                     /home/avcom/Documents/POC_nxmeta/stream2_stream.json
+      Manifest File: /home/avcom/Documents/POC_nxmeta/device_agent_manifest.json
+
+
+[ config.json ]
+
+  Central configuration for nx_setup.py, nx_overlay.py, and enc_cpu.py.
+
+  nx_meta:
+    host, port (7001), username, password, verify_ssl
+    → connection details for the NX Meta REST API
+
+  analytics:
+    engine_id  → Stub, Object Streamer engine UUID (filled by nx_setup.py)
+    manifest   → engine manifest template (used by REST-only path only)
+
+  streams:
+    stream1 and stream2 each have:
+      device_id       → NX Meta camera device UUID
+      device_agent_id → same as device_id for stub plugin
+      track_id        → analytics track identifier
+      type_id         → nx.base.vehicle (for REST push path)
+
+  overlay:
+    fps, confidence, token_refresh_margin_seconds,
+    api_timeout_seconds, max_lag_frames
+    → tuning parameters for OverlayPusher (REST push path)
+
+
+[ device_agent_manifest.json ]
+
+  Consumed by the NX Meta Stub Analytics Plugin as the device agent
+  manifest. Tells the plugin what object types it will emit.
+
+  typeLibrary.objectTypes: []   (no custom types)
+  supportedTypes:
+    - objectTypeId: "nx.base.Vehicle"
+      attributes: ["Color", "Brand"]
+
+  Why nx.base.Vehicle: it is a built-in NX Meta type. No custom type
+  registration is needed, and pushManifest() accepts it without error.
+
+
+[ stream1_stream.json / stream2_stream.json ]
+
+  Pre-generated bounding box data consumed by the Stub Analytics Plugin.
+  100,000 entries each (~19 MB), one entry per video frame.
+
+  Each entry:
+    trackId     : "track_s1" / "track_s2"
+    frameNumber : sequential integer starting at 0
+    typeId      : "nx.base.Vehicle"
+    boundingBox : normalized x/y/width/height (0.0–1.0)
+    attributes  : {Color: "Green", Brand: "stream1"/"stream2"}
+
+  The plugin reads this file and replays entries in frameNumber order,
+  one per incoming video frame. At frame N, the plugin sends the object
+  at entry N as a metadata packet to the NX Meta analytics engine.
+
+
+[ 1.mp4 / 4.mp4 ]
+
+  Source video files looped by BBoxAnimator. The bounding box is drawn
+  on top of these frames before they are sent to the RTSP server.
+  1.mp4 → stream1 (traffic intersection view)
+  4.mp4 → stream2 (earth/globe view)
+
+
+--------------------------------------------------------------------------------
+HOW TO RUN
+--------------------------------------------------------------------------------
+
+  # First time only (or when cameras change):
+  python3 gen_streams.py          # generate stream JSON files
+  python3 nx_setup.py             # enable stub plugin on NX Meta cameras
+  # Then manually set file paths in NX Meta Desktop (see nx_setup.py above)
+
+  # Every time:
+  python3 enc_cpu.py              # start RTSP streams
+
+  # Verify streams with GStreamer:
+  gst-launch-1.0 rtspsrc location=rtsp://192.168.10.80:8555/stream1 \
+    ! decodebin ! autovideosink
+
+--------------------------------------------------------------------------------
+KNOWN LIMITATIONS
+--------------------------------------------------------------------------------
+
+  - The /settings REST endpoint returns 501 on this NX Meta version.
+    Stream file and manifest file paths must be set manually in the
+    NX Meta Desktop UI each time the plugin is re-enabled.
+
+  - The stub plugin frame counter starts at 0 when the device agent
+    starts, independent of when enc_cpu.py started. The NX Meta overlay
+    box and the burned-in pixel box may drift over time. Acceptable for
+    POC; not suitable for production.
+
+  - stream.json files cover 4000s (~66 min). If the overlay stops
+    after that time, regenerate with a higher --frames value and
+    re-point the plugin file paths.
+
+  - The live REST push path (OverlayPusher in nx_overlay.py) is fully
+    implemented but not active. This NX Meta version blocks analytics
+    engine creation via REST (501). The stub plugin is the working path.
+
+================================================================================
