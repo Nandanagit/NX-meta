@@ -1,6 +1,6 @@
 {
   "nx_meta": {
-    "host": "192.168.10.80",
+    "host": "localhost",
     "port": 7001,
     "username": "admin",
     "password": "Qwert@123",

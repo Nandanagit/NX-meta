@@ -2,9 +2,6 @@
 This module will provide encoder functionality
 """
 
-from base64 import decode
-from gc import get_stats
-from os import stat
 from queue import Empty, Full
 import sys
 import itertools
@@ -13,7 +10,6 @@ import logging
 import threading
 import multiprocessing as mp
 import gi
-from pprint import pprint
 from logging.handlers import RotatingFileHandler
 
 gi.require_version('Gst', '1.0') 
@@ -137,7 +133,7 @@ class SensorFactory(GstRtspServer.RTSPMediaFactory):
         frame = self.cap.get_canvas()
         if frame.shape[:2] != (self.height, self.width):
             frame = cv2.resize(frame, (self.width, self.height))
-        data = frame.tostring()
+        data = frame.tobytes()
         buf = Gst.Buffer.new_allocate(None, len(data), None)
         buf.fill(0, data)
         buf.duration = self.duration
@@ -182,7 +178,8 @@ class SensorFactory(GstRtspServer.RTSPMediaFactory):
 class RTSP_utility_server(GstRtspServer.RTSPServer):
     def __init__(self, fps_list=[], suffix='test', rtp_port=8554,
                  ip='12.0.0.0', caps=(None,), Sizes=[[1080, 1920]],
-                 speed_preset='medium', verbosity=1, Indexes=[]):
+                 speed_preset='medium', verbosity=1, Indexes=[],
+                 preferred_subnet=""):
         GObject.threads_init()
         Gst.init(None)
         super(RTSP_utility_server, self).__init__(**{})
@@ -200,7 +197,7 @@ class RTSP_utility_server(GstRtspServer.RTSPServer):
         self.Sizes = Sizes
         self.Indexes = Indexes
         # self.attach(None)
-        self.ip = self.get_ip()
+        self.ip = self.get_ip(preferred_subnet)
         self.media_path_list = [None] * len(self.caps)
         self.clients_list = []
 
@@ -346,8 +343,20 @@ class RTSP_utility_server(GstRtspServer.RTSPServer):
         logging.info("Encoder main loop ended")
 
     @staticmethod
-    def get_ip():
-        return subprocess.check_output("hostname -I", shell=True).decode('utf-8').split(' ')[0]
+    def get_ip(preferred_subnet: str = "") -> str:
+        """Return the local IP on the same /24 subnet as preferred_subnet, else the first IP."""
+        try:
+            ips = [s for s in
+                   subprocess.check_output("hostname -I", shell=True).decode().split()
+                   if s and not s.startswith("172.")]
+            if preferred_subnet:
+                prefix = ".".join(preferred_subnet.split(".")[:3]) + "."
+                match = next((ip for ip in ips if ip.startswith(prefix)), None)
+                if match:
+                    return match
+            return ips[0] if ips else "127.0.0.1"
+        except Exception:
+            return "127.0.0.1"
 
 
 class encoders():
@@ -454,22 +463,54 @@ class Cap_Gstremer:
         return A
 
 if __name__ == '__main__':
+    import json
     import os
     from bbox_gen import BBoxAnimator
 
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 
     base = os.path.dirname(os.path.abspath(__file__))
+    sync_path = os.path.join(base, 'sync_state.json')
+
+    # Prefer the IP on the same subnet as the NX Meta server so the logged
+    # RTSP URL is the one NX Meta actually uses to connect.
+    _nx_host = ""
+    try:
+        with open(os.path.join(base, 'config.json')) as _f:
+            _nx_host = json.load(_f).get("nx_meta", {}).get("host", "")
+    except Exception:
+        pass
+
+    # The stub plugin only advances its frame counter when RTSP frames arrive.
+    # When enc_cpu.py is down, the plugin is paused at the last frame it received.
+    # On restart, resume both animators from that saved position so the physics
+    # stays in sync with the plugin without needing to reset the device agents
+    # (which would clear the manually-configured stream file paths).
+    start_frame1 = start_frame2 = 0
+    if os.path.exists(sync_path):
+        try:
+            with open(sync_path) as f:
+                state = json.load(f)
+            start_frame1 = int(state.get('stream1_frame', 0))
+            start_frame2 = int(state.get('stream2_frame', 0))
+            logging.info(
+                'Resuming from saved state: stream1 frame=%d  stream2 frame=%d',
+                start_frame1, start_frame2,
+            )
+        except Exception as exc:
+            logging.warning('Could not read sync_state.json (%s) — starting from frame 0', exc)
 
     anim1 = BBoxAnimator(
         os.path.join(base, '1.mp4'),
         vx=2.0, vy=1.5, startx=50, starty=50,
         fps=25, stream_id=1, out_width=1280, out_height=720,
+        start_frame=start_frame1,
     )
     anim2 = BBoxAnimator(
         os.path.join(base, '4.mp4'),
         vx=-1.8, vy=2.2, startx=1180, starty=360,
         fps=25, stream_id=2, out_width=1280, out_height=720,
+        start_frame=start_frame2,
     )
 
     rtsp_server = RTSP_utility_server(
@@ -480,12 +521,31 @@ if __name__ == '__main__':
         verbosity=1,
         rtp_port=8555,
         Indexes=[1, 2],
+        preferred_subnet=_nx_host,
     )
 
-    logging.info('RTSP streams live on :8555/stream1 and :8555/stream2')
+    logging.info(
+        'RTSP streams live on  rtsp://%s:8555/stream1  and  rtsp://%s:8555/stream2',
+        rtsp_server.ip, rtsp_server.ip,
+    )
     try:
         while True:
             time.sleep(10)
     except KeyboardInterrupt:
+        pass
+    finally:
+        # Save frame positions so the next run resumes in sync with the stub plugin.
+        try:
+            with open(sync_path, 'w') as f:
+                json.dump({
+                    'stream1_frame': anim1.get_bbox_state()[2],
+                    'stream2_frame': anim2.get_bbox_state()[2],
+                }, f)
+            logging.info(
+                'Saved sync state: stream1=%d  stream2=%d',
+                anim1.frame_index, anim2.frame_index,
+            )
+        except Exception as exc:
+            logging.warning('Could not save sync_state.json: %s', exc)
         logging.info('Shutting down...')
         rtsp_server.shutdown()

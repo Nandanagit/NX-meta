@@ -254,11 +254,11 @@ FILE-BY-FILE DESCRIPTION
   100,000 entries each (~19 MB), one entry per video frame.
 
   Each entry:
-    trackId     : "track_s1" / "track_s2"
+    trackId     : "$$1" / "$$2"  ($$N = new UUID per stream cycle)
     frameNumber : sequential integer starting at 0
     typeId      : "nx.base.Vehicle"
     boundingBox : normalized x/y/width/height (0.0–1.0)
-    attributes  : {Color: "Green", Brand: "stream1"/"stream2"}
+    attributes  : {Color: "Blue", Brand: "stream1"/"stream2"}
 
   The plugin reads this file and replays entries in frameNumber order,
   one per incoming video frame. At frame N, the plugin sends the object
@@ -286,7 +286,7 @@ HOW TO RUN
   python3 enc_cpu.py              # start RTSP streams
 
   # Verify streams with GStreamer:
-  gst-launch-1.0 rtspsrc location=rtsp://192.168.10.80:8555/stream1 \
+  gst-launch-1.0 rtspsrc location=rtsp://192.168.1.76:8555/stream1 \
     ! decodebin ! autovideosink
 
 --------------------------------------------------------------------------------

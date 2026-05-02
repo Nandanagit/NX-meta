@@ -38,6 +38,7 @@ class BBoxAnimator:
         stream_id: int = 1,
         out_width: int = 1280,
         out_height: int = 720,
+        start_frame: int = 0,
     ):
         self.video_path = video_path
         self.vx = vx
@@ -50,6 +51,11 @@ class BBoxAnimator:
 
         self.x = max(0.0, min(float(startx), out_width  - self.BBOX_W))
         self.y = max(0.0, min(float(starty), out_height - self.BBOX_H))
+
+        # Fast-forward physics to match the stub plugin's current frame position.
+        # _step() is safe to call here before the background thread starts.
+        for _ in range(start_frame):
+            self._step()
 
         self._lock  = threading.Lock()
         self._frame = np.zeros((out_height, out_width, 3), dtype=np.uint8)

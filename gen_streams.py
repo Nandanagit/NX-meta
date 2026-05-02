@@ -82,7 +82,7 @@ DEVICE_AGENT_MANIFEST = {
 STREAMS = [
     {
         "key":      "stream1",
-        "track_id": "track_s1",
+        "track_id": "$$1",
         "startx":   50,
         "starty":   50,
         "vx":       2.0,
@@ -91,7 +91,7 @@ STREAMS = [
     },
     {
         "key":      "stream2",
-        "track_id": "track_s2",
+        "track_id": "$$2",
         "startx":   1180,
         "starty":   360,
         "vx":       -1.8,
@@ -106,6 +106,7 @@ def generate_stream(cfg: dict, n_frames: int) -> list:
     pp = PingPong(1280, 720, cfg["startx"], cfg["starty"], cfg["vx"], cfg["vy"])
     entries = []
     for frame_no in range(n_frames):
+        pp.step()
         entries.append({
             "trackId":     cfg["track_id"],
             "frameNumber": frame_no,
@@ -113,7 +114,6 @@ def generate_stream(cfg: dict, n_frames: int) -> list:
             "boundingBox": pp.normalized_bbox(),
             "attributes":  {"Color": "Blue", "Brand": cfg["label"]},
         })
-        pp.step()
     return entries
 
 
