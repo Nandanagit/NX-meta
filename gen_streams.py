@@ -101,6 +101,10 @@ STREAMS = [
 ]
 
 
+FRAME_DURATION_US = 40_000   # 25 fps
+START_TIMESTAMP_US = 0       # JSON-relative; plugin computes the delta on first frame.
+
+
 def generate_stream(cfg: dict, n_frames: int) -> list:
     """Return a list of per-frame object entries for the stub plugin."""
     pp = PingPong(1280, 720, cfg["startx"], cfg["starty"], cfg["vx"], cfg["vy"])
@@ -110,6 +114,7 @@ def generate_stream(cfg: dict, n_frames: int) -> list:
         entries.append({
             "trackId":     cfg["track_id"],
             "frameNumber": frame_no,
+            "timestampUs": START_TIMESTAMP_US + frame_no * FRAME_DURATION_US,
             "typeId":      "nx.base.Vehicle",
             "boundingBox": pp.normalized_bbox(),
             "attributes":  {"Color": "Blue", "Brand": cfg["label"]},

@@ -1,0 +1,7 @@
+{
+    "id": "com.mytest.facedetection",
+    "name": "Face Detection",
+    "description": "External Python face detector pushing detections via Analytics REST API.",
+    "version": "1.0.0",
+    "vendor": "Test"
+}

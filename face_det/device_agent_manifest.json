@@ -1,0 +1,7 @@
+{
+    "capabilities": "noCapabilities",
+    "supportedTypes": [
+        { "objectTypeId": "com.mytest.facedetection.face" }
+    ],
+    "typeLibrary": {}
+}

@@ -1,0 +1,6 @@
+myenv/
+__pycache__/
+*.pyc
+face_det/config.json
+face_det/integration_credentials.json
+venv/

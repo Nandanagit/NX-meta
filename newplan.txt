@@ -1,0 +1,237 @@
+# Timestamp-based metadata sync via a forked Object Streamer plugin
+
+## Context
+
+Today's overlay sync is **purely positional**: the stub Object Streamer plugin walks `streamN_stream.json` one entry per received RTSP frame ([device_agent.cpp:84-87](#L84-L87) of the stub source). The `frameNumber` field in the JSON is consulted as a key into `objectsByFrameNumber`, but the plugin's internal counter `m_frameNumber` is the real driver — it ticks once per `pushCompressedVideoFrame()` call. This means:
+
+- A single dropped RTSP frame between encoder and mediaserver → permanent +1 frame lag in the overlay, no recovery.
+- An encoder restart resumes physics from `sync_state.json`, but if the value is wrong, the overlay is offset forever.
+- Archive scrubbing is sketchy because the plugin only "knows" the live counter.
+
+Goal: switch the selection rule from positional (`m_frameNumber++`) to temporal — emit every JSON entry whose `timestampUs` ≤ the current video frame's UTC timestamp and that hasn't been emitted yet. The plugin already understands per-entry `timestampUs` for *stamping* outgoing packets ([device_agent.cpp:118-120](#L118-L120)); we are extending that field to also drive *selection*.
+
+End state: `enc_cpu.py` stamps every video frame with `time.time() * 1e6`, `gen_streams.py` writes monotonically-increasing `timestampUs` values into the JSON (`start_us + frame_no × 40000`), the patched plugin matches the two by time, and `sync_state.json` becomes irrelevant.
+
+## SDK & toolchain (already on box)
+
+- Plugin source root: `/home/avcom/Desktop/nxmeta/metadata_sdk/server_plugin_sdk/`
+- Object Streamer source: `samples/analytics/stub_analytics_plugin/src/nx/vms_server_plugins/analytics/stub/object_streamer/`
+- Pre-configured build dir: `/home/avcom/Desktop/nxmeta/metadata_sdk/server_plugin_sdk-build/`
+- Installed `.so` (target for replacement): `/opt/networkoptix-metavms/mediaserver/bin/plugins_optional/stub_analytics_plugin/libstub_analytics_plugin.so`
+- NX Meta version: 6.1.1.42649
+- Toolchain: cmake 3.28.3, g++ 12.4.0, make 4.3 — all installed.
+
+## Approach
+
+Patch the existing Object Streamer plugin in place (no fork, no new manifest). Auto-detect mode: if any entry in the JSON has a non-negative `timestampUs`, switch to timestamp-driven selection; otherwise fall back to today's frame-number selection. This keeps backward compatibility and means we don't need to touch the manifest or the manifest-side settings UI.
+
+### 1. Plugin: `stream_parser.h` — new container for timestamp-indexed entries
+
+In [stream_parser.h:73-77](#L73-L77), `StreamInfo` currently has:
+
+```cpp
+struct StreamInfo {
+    std::map<int, std::vector<Object>> objectsByFrameNumber;
+    std::set<std::string> objectTypeIds;
+};
+```
+
+Add a parallel container and a flag so we can keep both modes:
+
+```cpp
+struct StreamInfo {
+    std::map<int, std::vector<Object>> objectsByFrameNumber;  // legacy
+    std::vector<Object> objectsByTimestamp;                    // sorted by timestampUs
+    bool useTimestampMode = false;                             // true iff any entry had timestampUs
+    std::set<std::string> objectTypeIds;
+};
+```
+
+### 2. Plugin: `stream_parser.cpp` — populate the new container
+
+In [stream_parser.cpp:130-131](#L130-L131), today every parsed `Object` lands in `objectsByFrameNumber`. Replace that line with:
+
+```cpp
+if (object.timestampUs >= 0) {
+    result.useTimestampMode = true;
+    result.objectsByTimestamp.push_back(std::move(object));
+} else {
+    result.objectsByFrameNumber[object.frameNumberToGenerateObject].push_back(std::move(object));
+}
+```
+
+After the loop, sort the timestamp vector ascending by `timestampUs`:
+
+```cpp
+std::sort(result.objectsByTimestamp.begin(), result.objectsByTimestamp.end(),
+    [](const Object& a, const Object& b) { return a.timestampUs < b.timestampUs; });
+```
+
+(Add `#include <algorithm>` if not already present — it is, line 5 of `device_agent.cpp` but not in `stream_parser.cpp` yet.)
+
+### 3. Plugin: `device_agent.h` — bootstrap state for timestamp mode
+
+In [device_agent.h:47-58](#L47-L58), add three members:
+
+```cpp
+size_t m_nextTimestampIdx = 0;          // next un-emitted entry in objectsByTimestamp
+int64_t m_timestampDeltaUs = 0;         // video-clock − json-clock offset, set on first frame
+bool m_timestampDeltaInitialized = false;
+```
+
+### 4. Plugin: `device_agent.cpp` — temporal selection in `pushCompressedVideoFrame`
+
+In [device_agent.cpp:53-92](#L53-L92), replace the positional logic with a two-branch dispatcher:
+
+```cpp
+bool DeviceAgent::pushCompressedVideoFrame(Ptr<const ICompressedVideoPacket> videoPacket)
+{
+    const int64_t frameTsUs = videoPacket->timestampUs();
+
+    if (m_streamInfo.useTimestampMode) {
+        // Bootstrap: align JSON's clock to the video clock on the first frame.
+        if (!m_timestampDeltaInitialized && !m_streamInfo.objectsByTimestamp.empty()) {
+            m_timestampDeltaUs = frameTsUs - m_streamInfo.objectsByTimestamp.front().timestampUs;
+            m_timestampDeltaInitialized = true;
+        }
+
+        // Emit every entry whose adjusted timestamp <= current frame timestamp.
+        while (m_nextTimestampIdx < m_streamInfo.objectsByTimestamp.size()) {
+            const Object& obj = m_streamInfo.objectsByTimestamp[m_nextTimestampIdx];
+            const int64_t adjustedTsUs = obj.timestampUs + m_timestampDeltaUs;
+            if (adjustedTsUs > frameTsUs) break;
+
+            // Build a one-object packet stamped at the JSON's adjusted time.
+            for (auto& packet : generateMetadataForObject(obj, adjustedTsUs))
+                pushMetadataPacket(packet);
+
+            ++m_nextTimestampIdx;
+        }
+        return true;
+    }
+
+    // ---- legacy frame-number path: existing code unchanged ----
+    if (m_lastFrameTimestampUs >= 0) { /* ...current body... */ }
+    ++m_frameNumber;
+    if (m_frameNumber > m_maxFrameNumber) m_frameNumber = 0;
+    m_lastFrameTimestampUs = frameTsUs;
+    return true;
+}
+```
+
+Refactor the inner per-object packet-build loop from [device_agent.cpp:107-196](#L107-L196) into a helper `generateMetadataForObject(const Object&, int64_t adjustedTsUs)` so both branches can share it. Most of that 90-line block is the same code we already have — we just call it for one object at a time in the timestamp branch.
+
+Reset bookkeeping in `settingsReceived()` ([device_agent.cpp:250-254](#L250-L254)) — already does `m_frameNumber = 0`; add `m_nextTimestampIdx = 0; m_timestampDeltaInitialized = false;`.
+
+### 5. Plugin: build & deploy
+
+```bash
+cd /home/avcom/Desktop/nxmeta/metadata_sdk/server_plugin_sdk-build
+make -j$(nproc) stub_analytics_plugin    # builds libstub_analytics_plugin.so
+
+# Backup original, then replace
+sudo cp /opt/networkoptix-metavms/mediaserver/bin/plugins_optional/stub_analytics_plugin/libstub_analytics_plugin.so \
+        /opt/networkoptix-metavms/mediaserver/bin/plugins_optional/stub_analytics_plugin/libstub_analytics_plugin.so.bak
+sudo cp samples/analytics/stub_analytics_plugin/libstub_analytics_plugin.so \
+        /opt/networkoptix-metavms/mediaserver/bin/plugins_optional/stub_analytics_plugin/
+
+sudo systemctl restart networkoptix-metavms-mediaserver
+```
+
+(Confirm the produced `.so` path from CMake's output before copying — exact location depends on the build-dir layout.)
+
+### 6. `gen_streams.py` — emit `timestampUs` per entry
+
+Modify the `generate_stream` function in [gen_streams.py:104-117](#L104-L117) to add a per-frame timestamp:
+
+```python
+FRAME_DURATION_US = 40_000   # 25 fps
+START_TIMESTAMP_US = 0       # JSON-relative; plugin computes the delta on first frame
+
+def generate_stream(cfg: dict, n_frames: int) -> list:
+    pp = PingPong(1280, 720, cfg["startx"], cfg["starty"], cfg["vx"], cfg["vy"])
+    entries = []
+    for frame_no in range(n_frames):
+        pp.step()
+        entries.append({
+            "trackId":     cfg["track_id"],
+            "frameNumber": frame_no,                               # keep for fallback
+            "timestampUs": START_TIMESTAMP_US + frame_no * FRAME_DURATION_US,
+            "typeId":      "nx.base.Vehicle",
+            "boundingBox": pp.normalized_bbox(),
+            "attributes":  {"Color": "Blue", "Brand": cfg["label"]},
+        })
+    return entries
+```
+
+`START_TIMESTAMP_US = 0` is fine — the plugin's bootstrap (§4) computes the delta against the first received video frame's UTC, so absolute alignment is established at runtime.
+
+Regenerate after the edit:
+
+```bash
+python3 /home/avcom/Documents/POC_nxmeta/gen_streams.py
+```
+
+### 7. `enc_cpu.py` — stamp video frames with UTC microseconds
+
+Today the encoder uses a synthetic monotonic timestamp ([enc_cpu.py:141-143](#L141-L143)):
+
+```python
+timestamp = self.number_frames * self.duration
+buf.pts = buf.dts = int(timestamp)
+buf.offset = timestamp
+```
+
+Change to wall-clock UTC microseconds (still in nanoseconds for GStreamer's `GST_FORMAT_TIME`):
+
+```python
+ts_us = int(time.time() * 1_000_000)
+buf.pts = buf.dts = ts_us * 1000          # GStreamer wants nanoseconds
+buf.offset = ts_us * 1000
+buf.duration = self.duration
+self.number_frames += 1
+```
+
+`rtpbin.set_property('ntp-time-source', 1)` ([enc_cpu.py:182](#L182)) is already correct — the RTCP SR will now reflect Unix UTC, and inside the plugin `videoPacket->timestampUs()` will return that same UTC.
+
+### 8. Cleanup once timestamp mode works end-to-end
+
+- Delete `sync_state.json` ([sync_state.json](#)) — no longer needed for sync.
+- Remove `start_frame` plumbing from [bbox_gen.py:41,57-58](#L41) and [enc_cpu.py:505-517,553-559](#L505-L517) — encoder restarts now self-recover via timestamps.
+- Keep `frameNumber` in the JSON purely for legacy/fallback compatibility; the plugin only uses it if `timestampUs` is absent.
+
+## Critical files
+
+**Plugin (modify):**
+- `/home/avcom/Desktop/nxmeta/metadata_sdk/server_plugin_sdk/samples/analytics/stub_analytics_plugin/src/nx/vms_server_plugins/analytics/stub/object_streamer/stream_parser.h`
+- `/home/avcom/Desktop/nxmeta/metadata_sdk/server_plugin_sdk/samples/analytics/stub_analytics_plugin/src/nx/vms_server_plugins/analytics/stub/object_streamer/stream_parser.cpp`
+- `/home/avcom/Desktop/nxmeta/metadata_sdk/server_plugin_sdk/samples/analytics/stub_analytics_plugin/src/nx/vms_server_plugins/analytics/stub/object_streamer/device_agent.h`
+- `/home/avcom/Desktop/nxmeta/metadata_sdk/server_plugin_sdk/samples/analytics/stub_analytics_plugin/src/nx/vms_server_plugins/analytics/stub/object_streamer/device_agent.cpp`
+
+**POC (modify):**
+- `/home/avcom/Documents/POC_nxmeta/gen_streams.py` — emit `timestampUs`
+- `/home/avcom/Documents/POC_nxmeta/enc_cpu.py` — stamp buffers with `time.time()*1e6`
+- `/home/avcom/Documents/POC_nxmeta/stream1_stream.json`, `stream2_stream.json` — regenerated
+
+**Deploy:**
+- Replace `/opt/networkoptix-metavms/mediaserver/bin/plugins_optional/stub_analytics_plugin/libstub_analytics_plugin.so` (back up first)
+
+## Verification
+
+1. **Build cleanly**: `cd /home/avcom/Desktop/nxmeta/metadata_sdk/server_plugin_sdk-build && make -j$(nproc) stub_analytics_plugin` → no warnings introduced by our changes.
+2. **Plugin loads**: after replacing the `.so` and restarting the mediaserver, tail the server log:
+   `sudo journalctl -u networkoptix-metavms-mediaserver -f | grep -i stub`
+   Confirm the plugin loads and the camera's device agent reports the new stream file path with no parse errors.
+3. **Mode auto-detected**: add a one-line `NX_PRINT << "useTimestampMode=" << result.useTimestampMode;` in `parseObjectStreamFile`. Watch the server log on stream connect — should say `useTimestampMode=1` for our regenerated JSON.
+4. **Drift test (the real reason we're doing this)**:
+   a. Run the new encoder + new plugin → confirm bbox lines up frame-for-frame in NX Desktop.
+   b. While running, briefly block the RTSP port (`sudo iptables -A OUTPUT -p tcp --dport 8555 -j DROP` for 2 s, then remove). Reconnect.
+   c. With the **old** plugin this would create a permanent offset between burnt-in box and metadata box. With the new plugin, the metadata box should snap back to the burnt-in box's position within one frame.
+5. **Restart resilience**: kill `enc_cpu.py`, wait 10 s, restart it without touching anything. Boxes should still align after reconnection. (Old behavior required `sync_state.json`; new behavior should not.)
+6. **Backward compat**: rename one of the regenerated JSONs back to a version without `timestampUs` (or temporarily revert `gen_streams.py`). Plugin should fall back to frame-number mode and behave exactly like the original — no regression for users who haven't migrated.
+
+## Risk & rollback
+
+- The `.so` backup at `libstub_analytics_plugin.so.bak` is the rollback path: `sudo cp` it back, restart mediaserver. No state changes outside the `.so` swap.
+- The legacy frame-number path is preserved untouched, so any other consumer of the stub plugin (test fixtures, demos shipped with NX) keeps working.
+- Risk that `videoPacket->timestampUs()` is not actually wall-clock UTC inside the plugin (e.g., if RTCP SR is delayed). The bootstrap delta in §4 absorbs any constant offset; only an *evolving* mismatch would cause drift, which would point to a bug in the encoder's NTP timestamps rather than the plugin.

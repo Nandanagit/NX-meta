@@ -1,0 +1,9 @@
+{
+  "capabilities": "",
+  "streamTypeFilter": "compressedVideo",
+  "typeLibrary": {
+    "objectTypes": [
+      { "id": "com.mytest.facedetection.face", "name": "Face" }
+    ]
+  }
+}

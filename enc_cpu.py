@@ -71,7 +71,7 @@ def set_gst_logger(enable=False, verbosity=None):
 # format='%(asctime)s:%(levelname)s:%(name)s:%(message)s',
 # handlers=[RotatingFileHandler('GPU_enabled_frame_encode.log',maxBytes=1000000,backupCount=20)])
 
-DEFAULT_BITRATE = 5000
+DEFAULT_BITRATE = 500
 
 class SensorFactory(GstRtspServer.RTSPMediaFactory):
     def __init__(self, fps, img_shape, cols, verbosity=1, cap=None, speed_preset='medium', properties={}):
@@ -98,12 +98,12 @@ class SensorFactory(GstRtspServer.RTSPMediaFactory):
                                                                                            self.height,
                                                                                            fps)
         bitrate = 10000 if self.width >= 3840 else DEFAULT_BITRATE
-        self.launch_string = 'appsrc name=source is-live=true block=true do-timestamp=true \
+        self.launch_string = 'appsrc name=source is-live=true block=true \
             format=GST_FORMAT_TIME ' + caps_str + \
                              ' ! queue' \
                              ' ! videoconvert' \
                              ' ! video/x-raw,format=I420' \
-                             ' ! x264enc bitrate={} ' \
+                             ' ! x264enc bitrate={} tune=zerolatency speed-preset=ultrafast ' \
                              ' ! rtph264pay config-interval=1 pt=96 name=pay0' \
                              ''.format(str(bitrate))
         # self.launch_string = 'appsrc name=source is-live=true block=true do-timestamp=true \
@@ -119,38 +119,50 @@ class SensorFactory(GstRtspServer.RTSPMediaFactory):
     def set_cap(self, cap):
         self.cap = cap
 
-    def on_need_data(self, src, length):
-        # this method executes when client requests data
-        # logging.info("this method executes when client requests data")
-        Needed_Frames_tobesent=int(self.fps*(time.time()-self.INIT_TIME))
-        while self.SentFrames_N>=Needed_Frames_tobesent:
-            time.sleep(0.003)
-            Needed_Frames_tobesent = int(self.fps * (time.time() - self.INIT_TIME))
-            #print([self.SentFrames_N,Needed_Frames_tobesent])
-        # print([self.cap.ID,    self.SentFrames_N,time.ctime(),time.time()])
+    def _push_loop(self):
+        # This loop runs in a dedicated thread to avoid blocking the GLib main loop.
+        # It pushes frames at the target FPS exactly.
+        interval = 1.0 / self.fps
+        next_tick = time.time()
+        
+        # Give the pipeline a moment to transition to PLAYING
+        time.sleep(0.5)
 
-        self.SentFrames_N=self.SentFrames_N+1
-        frame = self.cap.get_canvas()
-        if frame.shape[:2] != (self.height, self.width):
-            frame = cv2.resize(frame, (self.width, self.height))
-        data = frame.tobytes()
-        buf = Gst.Buffer.new_allocate(None, len(data), None)
-        buf.fill(0, data)
-        buf.duration = self.duration
-        timestamp = self.number_frames * self.duration
-        buf.pts = buf.dts = int(timestamp)
-        buf.offset = timestamp
-        self.number_frames += 1
-        retval = self.appsrc.emit('push-buffer', buf)
+        while True:
+            try:
+                frame = self.cap.get_canvas()
+                if frame.shape[:2] != (self.height, self.width):
+                    frame = cv2.resize(frame, (self.width, self.height))
+                
+                data = frame.tobytes()
+                buf = Gst.Buffer.new_allocate(None, len(data), None)
+                buf.fill(0, data)
+                buf.duration = self.duration
+                timestamp = self.number_frames * self.duration
+                buf.pts = buf.dts = int(timestamp)
+                buf.offset = timestamp
+                self.number_frames += 1
+                
+                retval = self.appsrc.emit('push-buffer', buf)
 
-        if retval != Gst.FlowReturn.OK:
-            logging.info("[INFO]: retval not OK: {}".format(retval))
-        if retval == Gst.FlowReturn.FLUSHING:
-            logging.info('Offline')
+                if retval != Gst.FlowReturn.OK:
+                    if retval == Gst.FlowReturn.FLUSHING:
+                        logging.info('Stream offline, stopping push thread')
+                    else:
+                        logging.info("[INFO]: appsrc push-buffer returned: {}".format(retval))
+                    break
 
-        #  the following code has to be in relation with get_canvas from cap
-        # if self.verbosity > 0:  
-        #     logging.info("[INFO]: Unable to read frame from cap.")
+                next_tick += interval
+                sleep_for = next_tick - time.time()
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+                else:
+                    # If we fell behind, reset the clock to avoid bursting frames
+                    next_tick = time.time()
+                    
+            except Exception as e:
+                logging.error("Error in push_loop: {}".format(e))
+                break
 
     def do_create_element(self, url):
         if self.verbosity > 0:
@@ -162,13 +174,17 @@ class SensorFactory(GstRtspServer.RTSPMediaFactory):
         self.rtsp_media = rtsp_media
         rtsp_media.set_reusable(True)
         self.number_frames = 0
+        self.INIT_TIME = time.time()
         self.appsrc = rtsp_media.get_element().get_child_by_name('source')
 
         rtpbin = rtsp_media.get_element().get_child_by_name('manager')
         if rtpbin:
             rtpbin.set_property('ntp-time-source', 1)  # 1 = unix (system clock = UTC)
 
-        self.appsrc.connect('need-data', self.on_need_data)
+        # Start a dedicated thread for pushing frames to avoid blocking GLib main loop
+        self.push_thread = threading.Thread(target=self._push_loop)
+        self.push_thread.daemon = True
+        self.push_thread.start()
 
     def get_rtsp_media(self):
         if self.rtsp_media:
@@ -237,7 +253,7 @@ class RTSP_utility_server(GstRtspServer.RTSPServer):
             factory = SensorFactory(fps=fps, img_shape=img_shape, speed_preset=self.speed_preset,
                                     cols=1, verbosity=self.verbosity, cap=cap)
             factory.set_shared(True)
-            factory.set_stop_on_disconnect(True)
+            factory.set_stop_on_disconnect(False)
 
             logging.info('inside media_factories Stream on ' +
                          self.full_suffix + N_Index)
@@ -515,7 +531,7 @@ if __name__ == '__main__':
 
     rtsp_server = RTSP_utility_server(
         fps_list=[25, 25],
-        Sizes=[[720, 1280], [720, 1280]],
+        Sizes=[[180, 320], [180, 320]],
         caps=[anim1, anim2],
         suffix='stream',
         verbosity=1,

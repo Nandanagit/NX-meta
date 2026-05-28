@@ -1,0 +1,164 @@
+===============================================================================
+ Face Detection -> NX Meta Analytics : Metadata Push Pipeline (done.txt)
+===============================================================================
+
+PURPOSE
+-------
+Push externally-computed face-detection bounding boxes into NX Meta VMS so they
+render as analytics objects on a camera tile -- WITHOUT a compiled C++ SDK
+plugin. Pure Python: REST for setup/metadata + one JSON-RPC WebSocket for the
+device-agent creation callback.
+
+Server: NX Meta 6.1.1.42649 (networkoptix-metavms-mediaserver), localhost:7001
+Main script: to_nx.py    Reference (WS-only): face_push.py
+
+
+HIGH-LEVEL FLOW
+---------------
+  1. REST login as the integration user        -> bearer token
+  2. REST discover engine id (by engine name)
+  3. REST push engine manifest
+  4. Open WebSocket wss://host:7001/jsonrpc (Bearer auth)
+  5. WS subscribe (rest.v4.analytics.subscribe)
+  6. WS push engine manifest (engines.manifest.create)  -> binds engine to WS session
+  7. NX calls US back over WS: deviceAgents.create
+        -> we reply with an ObtainDeviceAgentResponse carrying the
+           device-agent manifest  -> NX instantiates the device agent
+  8. OpenCV reads walk.mp4, Haar cascade detects faces
+  9. REST POST object metadata per frame -> boxes render on the camera tile
+
+Steps 1-6 set up the engine. Step 7 is the critical handshake (NX must create
+the DeviceAgent before any metadata is accepted). Step 9 is the actual data.
+
+
+WHY THE WEBSOCKET IS REQUIRED
+-----------------------------
+For an "API integration" (external, no in-process .so), NX creates the
+DeviceAgent only by calling deviceAgents.create back into the integration over
+a live WebSocket. Pure-HTTP cannot receive that callback, so the agent is never
+created and every REST manifest/metadata call returns 500 "Device Agent ... not
+found". The WS must stay open for the whole run.
+
+
+ENDPOINTS USED
+--------------
+REST:
+  POST /rest/v1/login/sessions                                   (auth)
+  GET  /rest/v4/analytics/engines                                (discover engine id)
+  POST /rest/v4/analytics/engines/{engineId}/manifest            (engine manifest)
+  POST /rest/v4/analytics/engines/{engineId}/deviceAgents/{deviceId}/metadata/object  (metadata)
+WS  (wss://host:7001/jsonrpc, JSON-RPC 2.0):
+  request  rest.v4.analytics.subscribe
+  notify   rest.v4.analytics.engines.manifest.create
+  inbound  rest.v4.analytics.engines.deviceAgents.create   (NX -> us; we must reply)
+
+URL ID FORMATS (important):
+  engineId  -> UNBRACED            1546129e-0bab-4117-a947-8642591bf472
+  deviceId  -> BRACED, URL-encoded %7B1cfdcdf7-...-7cbbcb7684f4%7D
+
+
+SCHEMAS
+=======
+
+1) ENGINE MANIFEST  (engine_manifest.json), POST body wrapped as {"engineManifest": {...}}
+   {
+     "capabilities": "",
+     "streamTypeFilter": "compressedVideo",   <- REQUIRED. Without it NX spams
+                                                 "Unable to get stream requirements"
+                                                 and the engine never activates.
+     "typeLibrary": {
+       "objectTypes": [ { "id": "com.mytest.facedetection.face", "name": "Face" } ]
+     }
+   }
+
+2) DEVICE-AGENT MANIFEST  (device_agent_manifest.json)
+   {
+     "capabilities": "noCapabilities",
+     "supportedTypes": [ { "objectTypeId": "com.mytest.facedetection.face" } ],
+     "typeLibrary": {}
+   }
+
+3) ObtainDeviceAgentResponse  (our REPLY to the inbound WS deviceAgents.create)
+   This is the single trickiest part. NX expects exactly:
+   {
+     "type": "ok",
+     "data": {
+       "deviceAgentManifest": { ...device-agent manifest OBJECT... }
+     },
+     "error": { "errorCode": "noError", "errorMessage": "" }
+   }
+   GOTCHA: deviceAgentManifest must be a JSON OBJECT, NOT a JSON-encoded string.
+   (The OpenAPI docs label it "string", but the server's deserializer throws
+   "Object value expected" unless it is a real nested object.)
+
+4) METADATA / OBJECT  (POST .../metadata/object body)
+   {
+     "flags": "none",
+     "timestampMs": <int>,     <- MILLISECONDS, field is timestampMs (NOT timestampUs)
+     "durationMs":  3000,      <- MILLISECONDS, field is durationMs  (NOT durationUs)
+     "objects": [
+       {
+         "typeId":      "com.mytest.facedetection.face",
+         "trackId":     "<uuid>",
+         "boundingBox": "x,y,widthxheight",   <- STRING, normalized [0,1],
+                                                 literal 'x' between w and h
+         "confidence":  0.9
+       }
+     ]
+   }
+   GOTCHA: the time fields are timestampMs / durationMs in MILLISECONDS. Sending
+   timestampUs/durationUs (microseconds) is silently ignored -> objects land at
+   time 0 (1970) -> nothing ever renders on the live tile even though POST = 200.
+
+
+KEY GOTCHAS (the things that cost the most time)
+------------------------------------------------
+ - Toggle the integration ON for the camera in NX Desktop -> Camera Settings ->
+   Integrations. The userEnabledAnalyticsEngineIds PATCH alone is for in-process
+   plugins and does NOT create the API-integration device agent.
+ - Camera stream must be live (so NX processes it) for deviceAgents.create to fire.
+ - engineId unbraced in URLs, deviceId braced+urlencoded.
+ - Engine manifest MUST include streamTypeFilter.
+ - deviceAgents.create reply MUST be {type, data:{deviceAgentManifest:OBJECT}, error}.
+ - Metadata time fields are timestampMs/durationMs in MILLISECONDS.
+ - trackId should be STABLE per tracked object across frames; a fresh uuid every
+   frame makes NX treat each as a one-frame track (poor/again no rendering).
+ - boundingBox is a normalized-[0,1] string "x,y,wxh" for the REST metadata path.
+   (The WS metadata path in face_push.py uses an {x,y,width,height} OBJECT instead.)
+
+
+HOW TO RECREATE
+---------------
+ 1. Register/approve the integration user; note its credentials.
+ 2. config.json: host, port, admin creds, integration device_id (braced),
+    rtsp_url (file path or rtsp://...).
+ 3. integration_credentials.json: integration_user + integration_pass.
+ 4. engine_manifest.json + device_agent_manifest.json as above.
+ 5. In NX Desktop: add the camera, enable the integration on it (Integrations
+    tab), open it live.
+ 6. Run: python3 to_nx.py
+ 7. Verify the device agent exists:
+      curl -sk -H "Authorization: Bearer $TOKEN" \
+        ".../rest/v3/devices/%7B<deviceId>%7D" | jq '.parameters.deviceAgentManifests | keys'
+    -> the engine UUID should appear in the list.
+ 8. Boxes appear on the camera tile (held durationMs each).
+
+
+FILES
+-----
+  to_nx.py                  main pipeline (REST + WS babysitter thread)
+  face_push.py              reference, pure-WS variant (metadata over WS notify)
+  rpc_client.py             minimal JSON-RPC-over-WebSocket client
+  config.json               host/port/creds/device_id/rtsp_url
+  integration_credentials.json
+  engine_manifest.json
+  device_agent_manifest.json
+
+DEBUGGING
+---------
+  Server log: /opt/networkoptix-metavms/mediaserver/var/log/main.log
+  Set logLevel=VERBOSE in mediaserver.conf + restart for full analytics traces.
+  Most useful filter:
+    sudo grep -E 'ObtainDeviceAgentResponse|Device Agent.*not found|Unable to get
+      stream|Failed to deserialize|deviceAgentManifests' main.log
+===============================================================================
