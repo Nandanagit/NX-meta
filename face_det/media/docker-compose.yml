@@ -1,0 +1,8 @@
+services:
+  rtsp_server:
+    container_name: rtsp_forward
+    image: bluenviron/mediamtx:1.11.1
+    network_mode: host
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml
+    restart: always
