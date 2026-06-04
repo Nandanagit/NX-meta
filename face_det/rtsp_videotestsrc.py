@@ -86,19 +86,21 @@ class SensorFactory(GstRtspServer.RTSPMediaFactory):
         self.INIT_TIME = time.time()
         self.SentFrames_N = 0
         self.duration = 1.0 / fps * Gst.SECOND
-        key_int_max = ' key-int-max={} '.format(fps)
-        caps_str = 'caps=video/x-raw,format=BGR,width={},height={},framerate={}/1 '.format(self.width,
-                                                                                           self.height,
-                                                                                           fps)
         bitrate = 10000 if self.width >= 3840 else DEFAULT_BITRATE
-        self.launch_string = 'appsrc name=source is-live=true block=true do-timestamp=true \
-            format=GST_FORMAT_TIME ' + caps_str + \
-                             ' ! queue' \
-                             ' ! videoconvert' \
-                             ' ! video/x-raw,format=I420' \
-                             ' ! x264enc bitrate={} speed-preset=ultrafast tune=zerolatency ' \
-                             ' ! rtph264pay config-interval=1 pt=96 name=pay0' \
-                             ''.format(str(bitrate))
+        # Direct videotestsrc → x264enc → rtph264pay. GStreamer generates and
+        # paces the frames itself, so there is no appsrc back-pressure and the
+        # stream runs continuously for any number of clients (the old appsrc +
+        # on_need_data path stalled after a few seconds under NX + ffmpeg).
+        self.launch_string = (
+            'videotestsrc pattern={pat} is-live=true '
+            ' ! video/x-raw,width={w},height={h},framerate={fps}/1'
+            ' ! videoconvert'
+            ' ! video/x-raw,format=I420'
+            ' ! x264enc bitrate={br} speed-preset=ultrafast tune=zerolatency'
+            ' key-int-max={fps}'
+            ' ! rtph264pay config-interval=1 pt=96 name=pay0'
+        ).format(pat=VIDEOTESTSRC_PATTERN, w=self.width, h=self.height,
+                 fps=self.fps, br=bitrate)
 
     def set_cap(self, cap):
         self.cap = cap
@@ -139,9 +141,12 @@ class SensorFactory(GstRtspServer.RTSPMediaFactory):
         self.rtsp_media = rtsp_media
         rtsp_media.set_reusable(True)
         self.number_frames = 0
+        # Only present if the pipeline uses appsrc (the legacy frame-injection
+        # path). The direct videotestsrc pipeline has no 'source' element.
         self.appsrc = rtsp_media.get_element().get_child_by_name('source')
-        # executes when client requests data
-        self.appsrc.connect('need-data', self.on_need_data)
+        if self.appsrc is not None:
+            # executes when client requests data
+            self.appsrc.connect('need-data', self.on_need_data)
 
     def get_rtsp_media(self):
         if self.rtsp_media:
@@ -202,7 +207,10 @@ class RTSP_utility_server(GstRtspServer.RTSPServer):
             factory = SensorFactory(fps=fps, img_shape=img_shape, speed_preset=self.speed_preset,
                                     cols=1, verbosity=self.verbosity, cap=cap)
             factory.set_shared(True)
-            factory.set_stop_on_disconnect(True)
+            # Keep the media running across client churn: with stop_on_disconnect
+            # True, any client dropping (ffprobe test, NX reconnect) tore down the
+            # shared pipeline for everyone, stalling the stream.
+            factory.set_stop_on_disconnect(False)
 
             logging.info('inside media_factories Stream on ' +
                          self.full_suffix + N_Index)
