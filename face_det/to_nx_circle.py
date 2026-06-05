@@ -51,25 +51,52 @@ ENGINE_MANIFEST = json.loads((HERE / "engine_manifest.json").read_text())
 DEVICE_AGENT_MANIFEST = json.loads((HERE / "device_agent_manifest.json").read_text())
 
 # --- detection / stream config -------------------------------------------
-# READ_URL is what ffmpeg/ffprobe actually read. Reading the LAN IP
-# (192.168.10.80) hangs locally on this host, but loopback works — so read via
-# 127.0.0.1. CAMERA_URL is NX's advertised camera URL, used ONLY to match the
+# Each stream is one MediaMTX path published by a gst-launch ball publisher and
+# one NX camera. read_url is what ffmpeg/ffprobe actually read. Reading the LAN
+# IP (192.168.10.80) hangs locally on this host, but loopback works — so read
+# via 127.0.0.1. camera_url is NX's advertised camera URL, used ONLY to match the
 # push-target device in the deviceAgents.create handshake; it must equal exactly
 # what NX shows for the camera.
-READ_URL = "rtsp://127.0.0.1:554/video"            # ffmpeg reader + ffprobe (MediaMTX, loopback)
-CAMERA_URL = "rtsp://192.168.10.80:554/video"      # device matching only (must equal NX's camera URL)
+#
+# detect.mode:
+#   "bright" -> grayscale pixel value > BRIGHT_THRESH (the white ball)
+#   "hsv"    -> OR of cv2.inRange over detect["ranges"] = [(lower, upper), ...]
+#               in HSV (OpenCV H is 0-179). Red wraps the hue circle -> 2 ranges.
 RTSP_TRANSPORT = "tcp"       # ffmpeg RTSP transport: "tcp" (reliable) or "udp"
 FFMPEG_LOG = "/tmp/ffmpeg_to_nx_circle.log"  # ffmpeg stderr goes here for diagnosis
 BRIGHT_THRESH = 200          # pixel value strictly above this counts as "white"
 MIN_BLOB_AREA = 20           # ignore specks smaller than this (px) — noise guard
-PUSH_HZ = 15                 # metadata pushes per second
-DURATION_MS = 200            # how long each box stays (≥ 2× the push period)
-LATENCY_OFFSET_MS = -3900 #-2590      # box lagged the ball by ~2.65s → pull stamp earlier
+PUSH_HZ = 15                 # metadata pushes per second (per stream)
+DURATION_MS = 300            # box hold window (>= 2x push period)
+LATENCY_OFFSET_MS = -3900 #-2590  # default box stamp offset; box lagged ball ~3.9s
 STALE_S = 1.0                # if no NEW frame for this long, stop pushing (clear box)
-# --------------------------------------------------------------------------
 
-OBJECT_TYPE_ID = "com.mytest.facedetection.face"
-TRACK_ID = str(uuid.uuid4())          # one persistent moving object
+STREAMS = [
+    {"name": "white",
+     "read_url":   "rtsp://127.0.0.1:554/video1",
+     "camera_url": "rtsp://192.168.10.80:554/video1",
+     "type_id":    "com.mytest.ball.white",
+     "track_id":   str(uuid.uuid4()),
+     "detect":     {"mode": "bright"},
+     "latency_offset_ms": -4200},
+    {"name": "red",
+     "read_url":   "rtsp://127.0.0.1:554/video2",
+     "camera_url": "rtsp://192.168.10.80:554/video2",
+     "type_id":    "com.mytest.ball.red",
+     "track_id":   str(uuid.uuid4()),
+     # red wraps the HSV hue circle → two ranges
+     "detect":     {"mode": "hsv", "ranges": [([0, 120, 70], [10, 255, 255]),
+                                              ([160, 120, 70], [180, 255, 255])]},
+     "latency_offset_ms": -4100},
+    {"name": "green",
+     "read_url":   "rtsp://127.0.0.1:554/video3",
+     "camera_url": "rtsp://192.168.10.80:554/video3",
+     "type_id":    "com.mytest.ball.green",
+     "track_id":   str(uuid.uuid4()),
+     "detect":     {"mode": "hsv", "ranges": [([40, 80, 70], [85, 255, 255])]},
+     "latency_offset_ms": -3900},
+]
+# --------------------------------------------------------------------------
 
 BASE = f"https://{CFG['host']}:{CFG['port']}"
 DEVICE_ID_BRACED = CFG["device_id"]                  # fallback "{d437aaa7-…}"
@@ -77,11 +104,19 @@ DEVICE_ID_BRACED = CFG["device_id"]                  # fallback "{d437aaa7-…}"
 session = requests.Session()
 session.verify = False
 
-device_agent_ready = threading.Event()
-# Set from the deviceAgents.create whose camera URL matches CAMERA_URL, so the
-# metadata push targets the SAME device we're analyzing (not config's fallback).
-matched_device_id = None
+# Filled from each deviceAgents.create whose camera URL matches a STREAMS entry,
+# so each stream's metadata push targets the SAME device NX is analyzing.
+# Keyed by normalized camera_url -> braced device id. Each stream also carries its
+# own threading.Event (stream["ready"]) set when its device agent is created.
+matched_devices = {}
+_devices_lock = threading.Lock()
 _logged_sample = False
+# Set by the WS babysitter once the engine manifest is bound to the WS session.
+# main() waits on it before re-triggering the device agents (see rebind_agents).
+engine_bound_evt = threading.Event()
+
+for _s in STREAMS:
+    _s["ready"] = threading.Event()
 
 
 def _url_matches(a: str, b: str) -> bool:
@@ -187,15 +222,17 @@ class RtspReader:
 
 
 # ---------------------------------------------------------------------------
-# Detection: bright pixels (>200) → largest blob → normalized bounding box
+# Detection: a per-stream mask (bright pixels or HSV color range) → largest
+# blob → normalized bounding box.
 # ---------------------------------------------------------------------------
 
-def detect_bright_bbox(frame):
-    """Return (x, y, w, h) normalized to [0,1] for the largest bright blob, or None."""
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    _, mask = cv2.threshold(gray, BRIGHT_THRESH, 255, cv2.THRESH_BINARY)
-    # morphological open removes single-pixel noise; close merges nearby bright
-    # pixels into one blob ("find the nearest pixels to make a bounding box").
+def _largest_blob_bbox(mask, shape):
+    """Largest blob in `mask` → (x, y, w, h) normalized to [0,1], or None.
+
+    Shared tail for both detection modes: morphological open removes single-pixel
+    noise, close merges nearby pixels into one blob, then take the biggest contour.
+    `shape` is the (H, W) of the source frame.
+    """
     kernel = np.ones((5, 5), np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
@@ -208,8 +245,28 @@ def detect_bright_bbox(frame):
         return None
 
     x, y, w, h = cv2.boundingRect(c)
-    H, W = gray.shape
+    H, W = shape[:2]
     return (x / W, y / H, w / W, h / H)
+
+
+def detect_bbox(frame, detect):
+    """Return (x, y, w, h) normalized to [0,1] for the largest matching blob, or None.
+
+    `detect` is a stream's detection config:
+      {"mode": "bright"}                         -> grayscale > BRIGHT_THRESH
+      {"mode": "hsv", "ranges": [(lo, hi), ...]} -> OR of cv2.inRange in HSV
+    """
+    mode = detect.get("mode", "bright")
+    if mode == "hsv":
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        mask = None
+        for lo, hi in detect["ranges"]:
+            m = cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
+            mask = m if mask is None else cv2.bitwise_or(mask, m)
+    else:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        _, mask = cv2.threshold(gray, BRIGHT_THRESH, 255, cv2.THRESH_BINARY)
+    return _largest_blob_bbox(mask, frame.shape)
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +330,38 @@ def push_engine_manifest(engine_id: str) -> None:
     log.info("engine manifest pushed")
 
 
+def rebind_agents(engine_id: str, device_ids_braced: list) -> None:
+    """Re-trigger each device agent AFTER the WS engine bind, so it is wired into
+    the analytics pipeline.
+
+    NX floods deviceAgents.create on connect, before we bind the engine manifest to
+    the WS session; agents created from those early replies are inert (metadata is
+    accepted with HTTP 200 but silently dropped — 0 object tracks). Toggling the
+    engine off→on in each device's userEnabledAnalyticsEngineIds makes NX delete and
+    re-create the agent; the fresh create now arrives post-bind and the agent works.
+    (This is the REST equivalent of the manual Camera Settings → Integrations off/on
+    that was verified to make boxes appear.)
+    """
+    admin = login_admin()
+    H = {"Authorization": f"Bearer {admin}"}
+    braced = "{" + engine_id + "}"
+    for dev in device_ids_braced:
+        durl = quote(dev, safe="")
+        try:
+            r = session.get(f"{BASE}/rest/v3/devices/{durl}", headers=H, timeout=10)
+            cur = (r.json() or {}).get("userEnabledAnalyticsEngineIds") or []
+            without = [e for e in cur if e.strip("{}").lower() != engine_id.lower()]
+            withn = without + [braced]
+            session.patch(f"{BASE}/rest/v3/devices/{durl}", headers=H,
+                          json={"userEnabledAnalyticsEngineIds": without}, timeout=10)
+            time.sleep(0.6)
+            session.patch(f"{BASE}/rest/v3/devices/{durl}", headers=H,
+                          json={"userEnabledAnalyticsEngineIds": withn}, timeout=10)
+            log.info("rebind: toggled analytics engine off→on for device %s", dev)
+        except Exception as e:
+            log.warning("rebind: toggle failed for device %s (%s)", dev, e)
+
+
 def push_objects(engine_id: str, device_url: str, timestamp_ms: int,
                  objects: list) -> None:
     global _logged_sample
@@ -296,20 +385,27 @@ def ws_babysitter(token: str, engine_id_unbraced: str) -> None:
         await rpc.connect(f"wss://{CFG['host']}:{CFG['port']}/jsonrpc",
                           bearer_token=token)
 
-        async def on_create(params: dict) -> dict:
-            global matched_device_id
+        def on_create(params: dict) -> dict:
             log.info("WS: deviceAgents.create received: %s",
                      json.dumps(params)[:300])
             p = params.get("parameters") or {}
             dev_id = p.get("id")
             dev_url = p.get("url", "")
-            # Only mark ready for the device whose camera URL == CAMERA_URL,
-            # so we push the box to the exact stream we're analyzing.
-            if dev_id and _url_matches(dev_url, CAMERA_URL):
-                matched_device_id = dev_id
-                log.info("WS: matched analyzed stream → target device %s", dev_id)
-                device_agent_ready.set()
-            # Always reply ok so NX instantiates every device agent it asks about.
+            # Match this device to a STREAMS entry by camera URL, so each stream
+            # pushes boxes to the exact device NX is analyzing for it.
+            if dev_id:
+                for s in STREAMS:
+                    if _url_matches(dev_url, s["camera_url"]):
+                        with _devices_lock:
+                            matched_devices[s["camera_url"]] = dev_id
+                        log.info("WS: matched stream %r → target device %s",
+                                 s["name"], dev_id)
+                        s["ready"].set()
+                        break
+            # Reply ok immediately (NX serializes: it won't answer our subscribe
+            # until this create is answered). Agents created here — before the engine
+            # manifest is bound below — are NOT wired to the analytics pipeline, so
+            # we re-trigger a fresh create per device AFTER binding (see rebind_*).
             return {
                 "type": "ok",
                 "data": {"deviceAgentManifest": DEVICE_AGENT_MANIFEST},
@@ -330,6 +426,8 @@ def ws_babysitter(token: str, engine_id_unbraced: str) -> None:
         rpc.on("rest.v4.analytics.engines.deviceAgents.integrationSideSettings.get",
                lambda _p: {"settingsValues": {}, "settingsModel": {}})
 
+        # NX requires subscribe BEFORE manifest.create (sending manifest first is
+        # rejected with "Integration has failed to subscribe").
         read_loop = asyncio.create_task(rpc.run())
         await rpc.request("rest.v4.analytics.subscribe", {})
         log.info("WS: subscribed")
@@ -339,6 +437,7 @@ def ws_babysitter(token: str, engine_id_unbraced: str) -> None:
             "rest.v4.analytics.engines.manifest.create",
             {"id": braced_engine, "engineManifest": ENGINE_MANIFEST})
         log.info("WS: engine manifest pushed (engine=%s)", braced_engine)
+        engine_bound_evt.set()   # let main() re-trigger the device agents now
 
         await read_loop
 
@@ -351,47 +450,36 @@ def ws_babysitter(token: str, engine_id_unbraced: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Main driver — read stream, detect white blob, push time-synced box to NX
+# Per-stream driver — read one stream, detect its colored blob, push time-synced
+# boxes to that stream's NX device. One of these runs per STREAMS entry.
 # ---------------------------------------------------------------------------
 
-def main() -> None:
-    # Optional CLI override for fast latency tuning: `python3 to_nx_circle.py -300`
-    # (negative pulls the box earlier; positive makes it lag more).
-    global LATENCY_OFFSET_MS
-    if len(sys.argv) > 1:
-        try:
-            LATENCY_OFFSET_MS = int(sys.argv[1])
-        except ValueError:
-            log.warning("ignoring non-integer offset arg: %r", sys.argv[1])
-    log.info("LATENCY_OFFSET_MS = %d ms", LATENCY_OFFSET_MS)
-
-    login_integration()
-    engine_id = discover_engine_id()
-    push_engine_manifest(engine_id)
-
-    token = session.headers["Authorization"].split()[1]
-    threading.Thread(target=ws_babysitter, args=(token, engine_id),
-                     daemon=True, name="ws-babysitter").start()
-
-    log.info("waiting for WebSocket handshake / deviceAgents.create matching %s ...",
-             CAMERA_URL)
-    if not device_agent_ready.wait(timeout=30):
-        log.warning("no deviceAgents.create matched %s within 30s — "
-                    "falling back to config device_id %s", CAMERA_URL, DEVICE_ID_BRACED)
-
-    device_id_braced = matched_device_id or DEVICE_ID_BRACED
+def run_stream(stream: dict, engine_id: str) -> None:
+    name = stream["name"]
+    with _devices_lock:
+        device_id_braced = matched_devices.get(stream["camera_url"])
+    if not device_id_braced:
+        # No deviceAgents.create matched this stream's camera_url. Pushing to the
+        # shared config fallback would target an unrelated/stale device and spam
+        # 500 "Device Agent not found" — so skip this stream instead.
+        log.warning("[%s] no device agent for %s — skipping. Add a camera at that "
+                    "EXACT url in NX, open it live, and enable the integration on it.",
+                    name, stream["camera_url"])
+        return
     device_url = quote(device_id_braced, safe="")
-    log.info("pushing metadata to device %s", device_id_braced)
+    offset_ms = stream.get("latency_offset_ms", LATENCY_OFFSET_MS)
+    log.info("[%s] pushing metadata to device %s (offset=%d ms)",
+             name, device_id_braced, offset_ms)
 
-    reader = RtspReader(READ_URL, RTSP_TRANSPORT)
+    reader = RtspReader(stream["read_url"], RTSP_TRANSPORT)
     if not reader.wait_ready(timeout=20):
-        log.error("RTSP stream %s produced no frame within 20s — aborting. "
-                  "Check %s and that the stream is up (ss -ltnp | grep 8555).",
-                  READ_URL, FFMPEG_LOG)
-        sys.exit(1)
+        log.error("[%s] RTSP stream %s produced no frame within 20s — giving up "
+                  "on this stream. Check %s and that the publisher is up.",
+                  name, stream["read_url"], FFMPEG_LOG)
+        return
 
-    log.info("tracking bright (>%d) blob, pushing time-synced boxes at %d Hz",
-             BRIGHT_THRESH, PUSH_HZ)
+    log.info("[%s] tracking %s blob, pushing time-synced boxes at %d Hz",
+             name, stream["detect"].get("mode", "bright"), PUSH_HZ)
     period = 1.0 / PUSH_HZ
     pushed = hits = 0
     last_log = time.monotonic()
@@ -414,81 +502,163 @@ def main() -> None:
             # Source not delivering new frames → don't push a frozen box; clear it.
             objects = []
             if not stalled:
-                log.warning("stream stalled (no new frame for >%.1fs) — clearing box",
-                            STALE_S)
+                log.warning("[%s] stream stalled (no new frame for >%.1fs) — clearing box",
+                            name, STALE_S)
                 stalled = True
         else:
             if stalled:
-                log.info("stream recovered")
+                log.info("[%s] stream recovered", name)
                 stalled = False
-            bbox = detect_bright_bbox(frame)
+            bbox = detect_bbox(frame, stream["detect"])
             if bbox is not None:
                 x, y, w, h = bbox
                 objects = [{
-                    "typeId":      OBJECT_TYPE_ID,
-                    "trackId":     TRACK_ID,
+                    "typeId":      stream["type_id"],
+                    "trackId":     stream["track_id"],
                     "boundingBox": f"{x},{y},{w}x{h}",
                     "confidence":  0.9,
                 }]
                 hits += 1
             else:
-                # nothing bright this frame → push empty list so a stale box clears
+                # nothing matched this frame → push empty list so a stale box clears
                 objects = []
 
         # Stamp with the frame's arrival time (time sync); fall back to now() when
         # there is no fresh frame so an empty/clear push still lands at "now".
-        ts_ms = (recv_ms if not stale else int(time.time() * 1000)) + LATENCY_OFFSET_MS
+        ts_ms = (recv_ms if not stale else int(time.time() * 1000)) + offset_ms
         try:
             push_objects(engine_id, device_url, ts_ms, objects)
             pushed += 1
         except requests.HTTPError as e:
-            log.error("metadata push failed: %s", e)
+            log.error("[%s] metadata push failed: %s", name, e)
 
         if now - last_log > 2.0:
             if stale:
-                log.info("pushed=%d hits=%d  (stream stalled)", pushed, hits)
+                log.info("[%s] pushed=%d hits=%d  (stream stalled)", name, pushed, hits)
             elif bbox is not None:
-                log.info("pushed=%d hits=%d  box=(%.3f,%.3f,%.3fx%.3f)",
-                         pushed, hits, *bbox)
+                log.info("[%s] pushed=%d hits=%d  box=(%.3f,%.3f,%.3fx%.3f)",
+                         name, pushed, hits, *bbox)
             else:
-                log.info("pushed=%d hits=%d  (no bright blob this frame)",
-                         pushed, hits)
+                log.info("[%s] pushed=%d hits=%d  (no blob this frame)",
+                         name, pushed, hits)
             last_log = now
 
         time.sleep(period)
 
 
 # ---------------------------------------------------------------------------
-# Standalone local preview (additive; does NOT push to NX). Run with --preview.
-# Reuses RtspReader + detect_bright_bbox; cv2 GUI runs on the main thread here.
+# Main driver — one login / engine / WebSocket, then one push loop per stream
 # ---------------------------------------------------------------------------
 
-def draw_bbox(frame, bbox, color=(0, 255, 0)):
+def main() -> None:
+    # Optional CLI override for fast latency tuning: `python3 to_nx_circle.py -300`
+    # (negative pulls the box earlier; positive makes it lag more). Applied as the
+    # global default to any stream that does not set its own latency_offset_ms.
+    global LATENCY_OFFSET_MS
+    if len(sys.argv) > 1:
+        try:
+            LATENCY_OFFSET_MS = int(sys.argv[1])
+        except ValueError:
+            log.warning("ignoring non-integer offset arg: %r", sys.argv[1])
+    log.info("default LATENCY_OFFSET_MS = %d ms", LATENCY_OFFSET_MS)
+
+    login_integration()
+    engine_id = discover_engine_id()
+    push_engine_manifest(engine_id)
+
+    # Optional bisection helper: ONLY_STREAM=white runs a single stream.
+    import os
+    only = os.environ.get("ONLY_STREAM")
+    active = [s for s in STREAMS if (only is None or s["name"] == only)]
+    log.info("active streams: %s", [s["name"] for s in active])
+
+    token = session.headers["Authorization"].split()[1]
+    threading.Thread(target=ws_babysitter, args=(token, engine_id),
+                     daemon=True, name="ws-babysitter").start()
+
+    log.info("waiting up to 30s for deviceAgents.create for %d streams ...", len(active))
+    deadline = time.monotonic() + 30
+    for s in active:
+        remaining = max(0.0, deadline - time.monotonic())
+        if not s["ready"].wait(timeout=remaining):
+            log.warning("[%s] no deviceAgents.create matched %s in time — "
+                        "falling back to config device_id %s",
+                        s["name"], s["camera_url"], DEVICE_ID_BRACED)
+
+    # Auto-toggle (rebind) DISABLED for now — re-enable to make boxes render when
+    # the cameras already had the integration enabled before this process connected.
+    # # Wait for the WS engine bind, then re-trigger each matched device agent so it
+    # # is created post-bind and actually wired into the analytics pipeline.
+    # if engine_bound_evt.wait(timeout=15):
+    #     with _devices_lock:
+    #         dev_ids = [matched_devices[s["camera_url"]] for s in active
+    #                    if s["camera_url"] in matched_devices]
+    #     if dev_ids:
+    #         rebind_agents(engine_id, dev_ids)
+    #         log.info("waiting 4s for post-rebind deviceAgents.create ...")
+    #         time.sleep(4)
+    # else:
+    #     log.warning("engine never bound over WS — skipping rebind")
+
+    threads = []
+    for s in active:
+        t = threading.Thread(target=run_stream, args=(s, engine_id),
+                             daemon=True, name=f"stream-{s['name']}")
+        t.start()
+        threads.append(t)
+
+    # Keep the process (and the daemon WS + stream threads) alive.
+    for t in threads:
+        t.join()
+
+
+# ---------------------------------------------------------------------------
+# Standalone local preview (additive; does NOT push to NX). Run with --preview.
+# Reuses RtspReader + detect_bbox; cv2 GUI runs on the main thread here. Useful
+# for tuning a stream's HSV ranges:  to_nx_circle.py --preview red
+# ---------------------------------------------------------------------------
+
+def _stream_by_arg(arg):
+    """Resolve a CLI stream selector (name or index) to a STREAMS entry."""
+    if arg is None:
+        return STREAMS[0]
+    for s in STREAMS:
+        if s["name"] == arg:
+            return s
+    try:
+        return STREAMS[int(arg)]
+    except (ValueError, IndexError):
+        log.warning("unknown stream %r — defaulting to %r", arg, STREAMS[0]["name"])
+        return STREAMS[0]
+
+
+def draw_bbox(frame, bbox, label="obj", color=(0, 255, 0)):
     """Draw a normalized [0,1] bbox onto frame (in place) with a label."""
     H, W = frame.shape[:2]
     nx, ny, nw, nh = bbox
     x, y, w, h = int(nx * W), int(ny * H), int(nw * W), int(nh * H)
     cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
-    cv2.putText(frame, "white", (x, max(0, y - 8)),
+    cv2.putText(frame, label, (x, max(0, y - 8)),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
     return frame
 
 
-def preview_main() -> None:
-    """Show the decoded frames with the detected box in a cv2 window.
+def preview_main(stream: dict) -> None:
+    """Show the decoded frames of one stream with the detected box in a cv2 window.
 
-    Standalone: opens its own RtspReader on READ_URL, detects the bright blob,
-    draws the box, and displays it. Press 'q' or ESC to quit. No NX metadata is
-    pushed in this mode.
+    Standalone: opens its own RtspReader on the stream's read_url, detects the
+    blob with the stream's detect config, draws the box, and displays it. Press
+    'q' or ESC to quit. No NX metadata is pushed in this mode.
     """
-    reader = RtspReader(READ_URL, RTSP_TRANSPORT)
+    reader = RtspReader(stream["read_url"], RTSP_TRANSPORT)
     if not reader.wait_ready(timeout=20):
         log.error("RTSP stream %s produced no frame within 20s — aborting. "
-                  "Check %s and that the stream is up.", READ_URL, FFMPEG_LOG)
+                  "Check %s and that the stream is up.", stream["read_url"], FFMPEG_LOG)
         sys.exit(1)
 
-    log.info("preview: showing %s — press 'q' or ESC to quit", READ_URL)
-    win = "to_nx_circle preview"
+    log.info("preview [%s]: showing %s — press 'q' or ESC to quit",
+             stream["name"], stream["read_url"])
+    win = f"to_nx_circle preview [{stream['name']}]"
     while True:
         frame, _ = reader.latest()
         if frame is None:
@@ -497,13 +667,13 @@ def preview_main() -> None:
             continue
 
         vis = frame.copy()
-        bbox = detect_bright_bbox(frame)
+        bbox = detect_bbox(frame, stream["detect"])
         if bbox is not None:
-            draw_bbox(vis, bbox)
+            draw_bbox(vis, bbox, stream["name"])
             x, y, w, h = bbox
             label = f"box: {x:.3f},{y:.3f},{w:.3f}x{h:.3f}"
         else:
-            label = "no bright blob"
+            label = "no blob"
         cv2.putText(vis, label, (10, 25),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
 
@@ -517,7 +687,10 @@ def preview_main() -> None:
 if __name__ == "__main__":
     try:
         if "--preview" in sys.argv:
-            preview_main()
+            # optional stream selector after --preview, e.g. `--preview red`
+            i = sys.argv.index("--preview")
+            sel = sys.argv[i + 1] if i + 1 < len(sys.argv) else None
+            preview_main(_stream_by_arg(sel))
         else:
             main()
     except KeyboardInterrupt:

@@ -3,7 +3,9 @@
   "streamTypeFilter": "compressedVideo",
   "typeLibrary": {
     "objectTypes": [
-      { "id": "com.mytest.facedetection.face", "name": "Face" }
+      { "id": "com.mytest.ball.white", "name": "White Ball" },
+      { "id": "com.mytest.ball.red",   "name": "Red Ball" },
+      { "id": "com.mytest.ball.green", "name": "Green Ball" }
     ]
   }
 }

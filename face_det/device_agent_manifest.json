@@ -1,7 +1,15 @@
 {
     "capabilities": "noCapabilities",
     "supportedTypes": [
-        { "objectTypeId": "com.mytest.facedetection.face" }
+        { "objectTypeId": "com.mytest.ball.white" },
+        { "objectTypeId": "com.mytest.ball.red" },
+        { "objectTypeId": "com.mytest.ball.green" }
     ],
-    "typeLibrary": {}
+    "typeLibrary": {
+        "objectTypes": [
+            { "id": "com.mytest.ball.white", "name": "White Ball" },
+            { "id": "com.mytest.ball.red",   "name": "Red Ball" },
+            { "id": "com.mytest.ball.green", "name": "Green Ball" }
+        ]
+    }
 }

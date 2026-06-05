@@ -125,6 +125,27 @@ KEY GOTCHAS (the things that cost the most time)
    frame makes NX treat each as a one-frame track (poor/again no rendering).
  - boundingBox is a normalized-[0,1] string "x,y,wxh" for the REST metadata path.
    (The WS metadata path in face_push.py uses an {x,y,width,height} OBJECT instead.)
+ - **DEVICE-AGENT BIND ORDER (multi-camera, the single hardest bug):** when one or
+   more cameras already have the integration enabled, NX sends deviceAgents.create
+   the instant the WS connects -- BEFORE we subscribe + push the engine manifest
+   over the WS session (NX even rejects manifest.create-before-subscribe with
+   "Integration has failed to subscribe", so subscribe MUST come first). Agents
+   created from those early replies are INERT: metadata POSTs return 200 but every
+   object is silently dropped (GET /rest/v4/analytics/objectTracks == [], NX log
+   "ObjectTrackCache contains 0 records"). Deferring the create reply does NOT work
+   -- NX won't answer our subscribe until the create is answered (deadlock).
+   FIX (see rebind_agents() in to_nx_circle.py): after the WS engine bind, toggle
+   each device's userEnabledAnalyticsEngineIds OFF then ON via
+   PATCH /rest/v3/devices/{id}; NX deletes + re-creates the agent, and the fresh
+   create now lands post-bind so the agent is wired into the analytics pipeline.
+   This is the REST equivalent of manually toggling Camera Settings -> Integrations
+   off/on after starting the pusher.
+ - objectTracks/ObjectTrackCache stay EMPTY when the camera is not recording (no
+   archive storage) -- that is NOT proof of a drop. Verify LIVE rendering on the
+   tile, not the objectTracks DB. (Recording here needs a license to enable.)
+ - One engine serves N device agents (one per camera); push each camera's objects
+   to its own /deviceAgents/{deviceId}/metadata/object. deviceId is per camera/
+   channel (multi-channel devices carry channelNumber).
 
 
 HOW TO RECREATE

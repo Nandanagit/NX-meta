@@ -1,0 +1,54 @@
+The goal
+Show 3 different videos in NX at once (a white ball, a red ball, a green ball), and draw a bounding box on each ball — a different colored detection on each camera tile.
+
+Part 1: Setting up multi-streaming (the easy part)
+What I did:
+
+Made a script (run_streams.sh) that publishes 3 videos, each on its own address: /video1 (white), /video2 (red), /video3 (green). Same server, different "channel" — like 3 TV channels on one cable.
+In NX, each address became its own camera, and NX gave each camera a unique ID.
+Rewrote the Python pusher (to_nx_circle.py) so instead of handling one video, it runs one detector per video: each watches its stream, finds its ball, and sends that box to that camera's unique address.
+Different detection per ball: the white ball is found by brightness; red and green can't be (a red ball looks dark in grayscale), so those use color matching instead.
+This part worked on the first try — all 3 cameras connected and the pusher was sending boxes to all 3.
+
+Part 2: The boxes wouldn't show up (the hard part)
+Everything looked successful — NX replied "OK 200" to every box we sent — but no boxes appeared on screen. This took a long time because NX gave no error; it just silently threw the boxes away.
+
+How I debugged it — by ruling out suspects one at a time:
+
+Suspect	How I checked	Result
+Wrong object type names	Switched back to the old "face" type	Still nothing — not it
+Wrong timestamps (box time doesn't match video)	Measured NX's clock vs ours; tried a huge 30-second window	Still nothing — not it
+Connection handshake done in wrong order	Reordered the startup steps	NX rejected it — not it, and proved the order is fixed
+Only happens with 3 cameras	Tried just 1 camera	Failed too — so it wasn't a multi-camera bug at all
+Camera needs recording	Tried to turn on recording	No license — and the demo worked before without it, so not it
+After eliminating all of those, I had the user do one test: while the pusher was running, toggle the integration off and back on for a camera in NX. The box instantly appeared. That was the breakthrough clue.
+
+Part 3: The actual cause and the fix
+The cause (in simple terms):
+Think of NX's setup as a phone call:
+
+You dial in (connect).
+You say "Hi, I'm the detector for these cameras" (this is the important step — it registers you).
+Then NX should say "OK, handle camera 1, camera 2, camera 3."
+But because the cameras were already switched on, NX jumped ahead and said "handle camera 1, 2, 3" the instant you dialed in — before you'd introduced yourself. So NX created the camera connections, but they weren't linked to a registered detector. They looked connected, accepted our boxes, and quietly dropped them all.
+
+I couldn't fix this by changing the order (NX refuses) or by stalling (NX freezes). The only thing that works is what the manual toggle did: switch a camera off and on after you've introduced yourself, so NX re-creates the connection properly.
+
+The fix:
+I made the code do that toggle automatically. Right after it introduces itself to NX, it calls NX's API to flip each camera's analytics off then on (rebind_agents() in the code). NX re-creates each camera connection — this time properly linked — and the boxes flow through.
+
+There was also a red herring that wasted time: I kept checking NX's "saved objects" database, which was always empty. Turns out that database only fills when the camera is recording (which needs a license you don't have). The live boxes work fine without it — I was just looking at the wrong place.
+
+How it works now
+run_streams.sh publishes the 3 balls (white/red/green) to 3 addresses.
+NX shows them as 3 cameras.
+python3 to_nx_circle.py starts up and:
+Logs in, registers itself with NX.
+Auto-toggles each camera's analytics off/on so the connections bind correctly.
+Runs 3 detectors in parallel — brightness for white, color for red/green — and sends each ball's box to its own camera at 15 times/second.
+Result: all 3 tiles show a moving box labeled White Ball / Red Ball / Green Ball, tracking each ball live. No manual clicking needed.
+The painful lesson is now written down in done.txt and saved to memory, so this never costs days again.
+
+One optional tweak for you: the red/green color ranges are rough first guesses — if a colored box ever looks slightly off, run myenv/bin/python3 to_nx_circle.py --preview red to fine-tune it visually.
+
+i did not run to_nx_circle.py, but still boxes appears howw
