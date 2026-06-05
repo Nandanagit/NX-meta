@@ -56,15 +56,15 @@ DEVICE_AGENT_MANIFEST = json.loads((HERE / "device_agent_manifest.json").read_te
 # 127.0.0.1. CAMERA_URL is NX's advertised camera URL, used ONLY to match the
 # push-target device in the deviceAgents.create handshake; it must equal exactly
 # what NX shows for the camera.
-READ_URL = "rtsp://127.0.0.1:8555/video1"          # ffmpeg reader + ffprobe
-CAMERA_URL = "rtsp://192.168.10.80:8555/video1"    # device matching only
+READ_URL = "rtsp://127.0.0.1:554/video"            # ffmpeg reader + ffprobe (MediaMTX, loopback)
+CAMERA_URL = "rtsp://192.168.10.80:554/video"      # device matching only (must equal NX's camera URL)
 RTSP_TRANSPORT = "tcp"       # ffmpeg RTSP transport: "tcp" (reliable) or "udp"
 FFMPEG_LOG = "/tmp/ffmpeg_to_nx_circle.log"  # ffmpeg stderr goes here for diagnosis
 BRIGHT_THRESH = 200          # pixel value strictly above this counts as "white"
 MIN_BLOB_AREA = 20           # ignore specks smaller than this (px) — noise guard
 PUSH_HZ = 15                 # metadata pushes per second
 DURATION_MS = 200            # how long each box stays (≥ 2× the push period)
-LATENCY_OFFSET_MS = 1000        # nudge if the box consistently leads/lags the ball
+LATENCY_OFFSET_MS = -3900 #-2590      # box lagged the ball by ~2.65s → pull stamp earlier
 STALE_S = 1.0                # if no NEW frame for this long, stop pushing (clear box)
 # --------------------------------------------------------------------------
 
@@ -458,9 +458,68 @@ def main() -> None:
         time.sleep(period)
 
 
+# ---------------------------------------------------------------------------
+# Standalone local preview (additive; does NOT push to NX). Run with --preview.
+# Reuses RtspReader + detect_bright_bbox; cv2 GUI runs on the main thread here.
+# ---------------------------------------------------------------------------
+
+def draw_bbox(frame, bbox, color=(0, 255, 0)):
+    """Draw a normalized [0,1] bbox onto frame (in place) with a label."""
+    H, W = frame.shape[:2]
+    nx, ny, nw, nh = bbox
+    x, y, w, h = int(nx * W), int(ny * H), int(nw * W), int(nh * H)
+    cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
+    cv2.putText(frame, "white", (x, max(0, y - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+    return frame
+
+
+def preview_main() -> None:
+    """Show the decoded frames with the detected box in a cv2 window.
+
+    Standalone: opens its own RtspReader on READ_URL, detects the bright blob,
+    draws the box, and displays it. Press 'q' or ESC to quit. No NX metadata is
+    pushed in this mode.
+    """
+    reader = RtspReader(READ_URL, RTSP_TRANSPORT)
+    if not reader.wait_ready(timeout=20):
+        log.error("RTSP stream %s produced no frame within 20s — aborting. "
+                  "Check %s and that the stream is up.", READ_URL, FFMPEG_LOG)
+        sys.exit(1)
+
+    log.info("preview: showing %s — press 'q' or ESC to quit", READ_URL)
+    win = "to_nx_circle preview"
+    while True:
+        frame, _ = reader.latest()
+        if frame is None:
+            if (cv2.waitKey(20) & 0xFF) in (ord("q"), 27):
+                break
+            continue
+
+        vis = frame.copy()
+        bbox = detect_bright_bbox(frame)
+        if bbox is not None:
+            draw_bbox(vis, bbox)
+            x, y, w, h = bbox
+            label = f"box: {x:.3f},{y:.3f},{w:.3f}x{h:.3f}"
+        else:
+            label = "no bright blob"
+        cv2.putText(vis, label, (10, 25),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+
+        cv2.imshow(win, vis)
+        if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
+            break
+
+    cv2.destroyAllWindows()
+
+
 if __name__ == "__main__":
     try:
-        main()
+        if "--preview" in sys.argv:
+            preview_main()
+        else:
+            main()
     except KeyboardInterrupt:
         pass
     except Exception:
